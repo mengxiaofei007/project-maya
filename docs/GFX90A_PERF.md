@@ -69,8 +69,26 @@ PCIe streaming, so the engine correctly keeps streaming rare.
 
 Other knobs tested without a consistent gain here: `MAYA_DS4_GRAPHS=1`
 (disarms on recap), `DS4_MTP_GRAPH=1`, `MAYA_DS4_HC_MIX_SPLIT=1`,
-`MAYA_DS4_RAM_SKIP_W=0.06`, `--cpu-threads 24/48` (CPU lane stays at 16
-workers on this host). `DS4_HC_FUSE=1` fails parity on wave64.
+`MAYA_DS4_RAM_SKIP_W=0.06`, `MAYA_DS4_EXPERT_MMQ=1`,
+`MAYA_DS4_CPU_LANE=smt`, `--cpu-threads 24/48`. `DS4_HC_FUSE=1` fails parity
+on wave64. A native wave64 MFMA int8 indexer (`v_mfma_i32_16x16x16i8`) was
+implemented, verified bit-exact against the baseline, but turned out slower
+than `sdot4` at 2K/8K (CTA / staging overhead), so it was not kept.
+
+## Where the decode time goes (`DS4_PROF`, 6.5 rows/window, 263-token prompt)
+
+- attention 7.97 ms / window (11.6%): hc entry 2.60, input GEMVs 10.26,
+  core (kv + indexer + sparse) 7.78, out projections 7.97 (measured as
+  overlapping stage segments)
+- routing + shared expert 9.17 ms (13.3%)
+- experts gate/up 0.67 ms (1.0%)
+- waiting for the CPU lane 2.48 ms (3.6%)
+- **down + post 48.28 ms (70.2%)** — includes `moe_down` and `wait_seq_add`
+  (the GPU waiting for the CPU lane's down-part results)
+
+Thus the remaining decode headroom is mostly on the CPU-lane / host-expert
+side rather than in GPU matrix kernels; the GPU-side MFMA work above mainly
+moves prefill.
 
 ## Remaining opportunities
 
