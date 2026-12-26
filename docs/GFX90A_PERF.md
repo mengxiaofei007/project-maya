@@ -16,7 +16,11 @@ all of those on scalar/shuffle fallbacks.
   dependent `ds_bpermute` LDS round trips, with the same operation order.
 - **Native `sdot4` indexer** (`src/ds4/ds4_kernels.cu`): the portable
   `index_score_sdot4_kernel` inner loop used `__builtin_amdgcn_sdot4` only on
-  gfx906; gfx90a now takes the same one-instruction dot4 path.
+  gfx906; gfx90a now takes the same one-instruction dot4 path, and the
+  `DS4_INDEX_SDOT4` gate defaults on for wave64 CDNA (use `DS4_INDEX_SDOT4=0`
+  to fall back to the FP32 indexer). A wave64 MFMA int8 indexer was also
+  implemented and verified bit-exact against the baseline, but was slower at
+  2K/8K (CTA count and staging overhead), so it was not kept.
 - **MFMA prompt experts for IQ quants** (`src/ds4/ds4_iq.cu`): add a wave64
   `set_tc_kernel` using `__builtin_amdgcn_mfma_f32_16x16x16f16` (256 threads =
   4 wavefronts = 2 row groups x 2 column groups of 16x16 per K step, same FP16
@@ -61,6 +65,7 @@ PCIe streaming, so the engine correctly keeps streaming rare.
 | v1.2.41 baseline (unmodified) | 34.3 (3.0-46.0) | 173 | 321 |
 | This branch, kernel changes only | 47.1 (38.4-49.5) | 287 | 665 |
 | This branch + THP / ROUTE_FUSE / DECODE_TRIM / DRAFT_COST | 49.0 (42.3-53.7) | 296 | 674 |
+| Plus default-on wave64 `sdot4` indexer | 42.9-45.5 (noisy CPU) | 306 | 686 |
 
 Other knobs tested without a consistent gain here: `MAYA_DS4_GRAPHS=1`
 (disarms on recap), `DS4_MTP_GRAPH=1`, `MAYA_DS4_HC_MIX_SPLIT=1`,

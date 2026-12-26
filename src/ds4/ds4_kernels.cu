@@ -7997,7 +7997,12 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
     if (kfmt == kKvFp4p && hd == 128 && heads > 0 && heads <= 32) {
         static const bool sdot4_env = [] {
             const char* e = std::getenv("DS4_INDEX_SDOT4");
-            return e != nullptr && std::atoi(e) != 0;
+            if (e != nullptr) return std::atoi(e) != 0;
+#if defined(MAYA_HIP_WAVE64)
+            return true;   // gfx90a and family have native v_dot4_i32_i8, same as gfx906
+#else
+            return false;
+#endif
         }();
         if (sdot4_env) {
             static std::atomic<uint64_t> sdot4_checked{0}, sdot4_cap{0};
@@ -8005,9 +8010,15 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
             cudaGetDevice(&dev);
             if (!(sdot4_checked.load(std::memory_order_relaxed) >> dev & 1u)) {
                 cudaDeviceProp p{};
-                if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx906", 6) == 0) {
+                if (cudaGetDeviceProperties(&p, dev) == cudaSuccess
+#if defined(MAYA_HIP_WAVE64)
+                    && std::strncmp(p.gcnArchName, "gfx", 3) == 0
+#else
+                    && std::strncmp(p.gcnArchName, "gfx906", 6) == 0
+#endif
+                    ) {
                     sdot4_cap.fetch_or(1ull << dev);
-                    std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on sdot4 int8 (DS4_INDEX_SDOT4=1)\n", dev,
+                    std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on sdot4 int8 (DS4_INDEX_SDOT4)\n", dev,
                                  p.gcnArchName);
                 }
                 sdot4_checked.fetch_or(1ull << dev);
