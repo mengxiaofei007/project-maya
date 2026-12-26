@@ -1982,7 +1982,6 @@ struct Model::Impl {
     }
     int mtp_chain_prefix = 0;   // DS4_DSPARK_CHAIN: when > 0, l.mtp rows [0..prefix-1] attend causally (nsel = t + 1)
     int64_t chain_calls = 0;
-#if !defined(MAYA_USE_HIP)
     // DS4_MTP_GRAPH=1 (opt-in, default OFF): per-sequence static CUDA graph caches for host-free mtp.0..2 on d_dev.
     MtpGraphCache<cudaGraphExec_t> mtp_graphs;
     MtpGraphCache<cudaGraphExec_t> mtp_chain_graphs;
@@ -1992,7 +1991,6 @@ struct Model::Impl {
     bool mtp_graph_capturing = false;
     bool mtp_graph_failed = false;
     bool mtp_chain_graph_failed = false;
-#endif
     struct TreeSpec {
         bool active = false;
         int T = 0;
@@ -3521,11 +3519,9 @@ struct Model::Impl {
     }
 
     ~Impl() {
-#if !defined(MAYA_USE_HIP)
         if (!devs.empty() && d_dev >= 0 && (size_t) d_dev < devs.size()) cudaSetDevice(devs[(size_t) d_dev].id);
         mtp_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
         mtp_chain_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
-#endif
         if (rf_pre.joinable()) rf_pre.join();
         blas_skip.store(true);
         if (blas_th.joinable()) blas_th.join();   // (it uses the cuBLAS handles destroyed below)
@@ -5699,7 +5695,7 @@ struct Model::Impl {
                 hc_fuse = std::strcmp(v, "1") == 0 || std::strcmp(v, "2") == 0;
                 hc_fuse_win = std::strcmp(v, "2") == 0;
 #ifdef MAYA_HIP_WAVE64
-                if (hc_fuse) {   // (its warp roundings are a 32-lane warp's)
+                if (hc_fuse) {   // hc_fuse_check fails on wave64: its warp roundings do not match the 32-lane form
                     err = std::string("DS4_HC_FUSE=") + v + " on a wave64 build";
                     return false;
                 }
@@ -5881,12 +5877,7 @@ struct Model::Impl {
                     return false;
                 }
                 decode_trim = (int) b;
-#ifdef MAYA_HIP_WAVE64
-                if (decode_trim & 3) {   // (the int8 roundings are a 32-lane warp's)
-                    err = std::string("DS4_DECODE_TRIM=") + v + ": bits 1 / 2 on a wave64 build";
-                    return false;
-                }
-#endif
+                // On wave64 HIP bits 1/2 use the half-wavefront roundings; decode_trim_check verifies them at startup.
                 if (((decode_trim & 1) && (!pk.gguf || g.ff % 32 != 0)) ||
                     ((decode_trim & 2) && (!pk.gguf || g.q_lora % 32 != 0))) {
                     err = std::string("DS4_DECODE_TRIM=") + v +
@@ -5912,12 +5903,7 @@ struct Model::Impl {
             }
             route_fuse = std::strcmp(v, "1") == 0 || std::strcmp(v, "2") == 0;
             route_fuse_win = std::strcmp(v, "2") == 0;
-#ifdef MAYA_HIP_WAVE64
-            if (route_fuse) {   // (its warp reductions are a 32-lane warp's)
-                err = std::string("DS4_ROUTE_FUSE=") + v + " on a wave64 build";
-                return false;
-            }
-#endif
+            // On wave64 HIP the warp reductions map to half-wavefronts; route_fuse_check verifies parity at startup.
             if (route_fuse && ahead_mode != 1) {   // (no other lookahead mode changes under it)
                 err = std::string("DS4_ROUTE_FUSE=") + v + " takes one layer of lookahead (DS4_AHEAD 1), not " +
                       std::to_string(ahead_mode);
@@ -24050,7 +24036,6 @@ struct Model::Impl {
         const double td0 = rtime_on ? now_ms() : 0.0;
         int cur = d_dev;   // the device the block's rows are on
         bool mtp_graphed = false;
-#if !defined(MAYA_USE_HIP)
         static const bool mtp_graph_on = [] {
             const char* e = ds4_env("DS4_MTP_GRAPH");
             return e != nullptr && std::atoi(e) != 0;
@@ -24145,7 +24130,6 @@ struct Model::Impl {
                 mtp_graphed = true;
             }
         }
-#endif
         const size_t hs = (size_t) T * H * D, rs = (size_t) g.win * g.hd;
         if (!mtp_graphed) {
             embed(d.emb_rows, T, d.h, D, H, d.st);
@@ -24699,7 +24683,6 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T2 * D * 2, cudaMemcpyHostToDevice, d.st));
                 const double tc0 = rtime_on ? now_ms() : 0.0;
                 bool chain_graphed = false;
-#if !defined(MAYA_USE_HIP)
                 MtpGraphGateInput mg2_in{};
                 mg2_in.enabled = mtp_graph_on;
                 mg2_in.failed = mtp_chain_graph_failed;
@@ -24794,7 +24777,6 @@ struct Model::Impl {
                         chain_graphed = true;
                     }
                 }
-#endif
                 if (!chain_graphed) {
                     embed(d.emb_rows, T2, d.h, D, H, d.st);
                     init_pre(d.pre, T2, d.st);
@@ -33388,7 +33370,6 @@ struct Model::Impl {
     // fill - disarms graphs for the run with one line on stderr, and the window runs as it always did.  The same
     // kernels in the same order with the same values: the outputs are the eager path's, bit for bit.
     bool graphs_step = false;   // (MAYA_DS4_GRAPHS: this window is a decode step's - step() / verify() - not a prompt's)
-#if !defined(MAYA_USE_HIP)
     // (the tensor-parallel form: every member's thread captures its own device's stream - the members' graphs
     //  independent, their hand-offs and all-reduces flag spins the kernels resolve at execution, host-mapped
     //  sequences the fill re-feeds - so a bucket holds one memory a device that ran the window)
@@ -33439,15 +33420,11 @@ struct Model::Impl {
                          //  and the recap's audit reference; no graph of it anywhere)
 
     static bool graphs_env() {
-#if defined(MAYA_USE_HIP)
-        return false;   // (hipGraph untested here; the hooks journal on HIP as on CUDA, the model half stays off)
-#else
         static const bool on = [] {
             const char* v = ds4_env("MAYA_DS4_GRAPHS");
             return v != nullptr && std::atoi(v) != 0;
         }();
         return on;
-#endif
     }
     // (MAYA_DS4_GRAPHS_DEBUG=1: the match's and the fill's findings on stderr - a bring-up tool, off otherwise)
     static bool graphs_debug() {
@@ -34434,12 +34411,6 @@ struct Model::Impl {
             disarm("a shape that keeps leaving its buckets");
         return true;
     }
-#else
-    bool graphs_on = false, graphs_armed = false;
-    bool graphs_want(int64_t, int) { return false; }   // (HIP: no graphs this cut, the hooks stay inert)
-    void graphs_arm(bool) {}
-    bool graphs_run(int64_t, int, std::string&) { return false; }
-#endif  // !MAYA_USE_HIP
 
     // threads: each device's thread enqueues its layers (a group's members each their share) at once, the
     // devices waiting on each other through host-mapped flags (the window's seq)

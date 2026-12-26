@@ -868,7 +868,7 @@ __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, in
     }
 }
 
-#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
 __device__ __forceinline__ float hip_xor16(float v) {
     return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x401f));
 }
@@ -887,7 +887,7 @@ __device__ __forceinline__ float hip_xor1(float v) {
 #endif
 
 __device__ __forceinline__ float warp_sum(float v) {
-#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
 #if DS4_IQ_STRICT_FP
     v = fadd_no_fma(v, hip_xor16(v));
     v = fadd_no_fma(v, hip_xor8(v));
@@ -988,7 +988,7 @@ __device__ __forceinline__ bool group(const Args& a, int grp, const uint8_t*& bl
 // RW rows a warp, 32 / RW lanes a row (a lane a sub-block a step), their sums over those lanes
 template <int RW>
 __device__ __forceinline__ float lanes_sum(float v) {
-#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
 #if DS4_IQ_STRICT_FP
     if constexpr (RW <= 1) v = fadd_no_fma(v, hip_xor16(v));
     if constexpr (RW <= 2) v = fadd_no_fma(v, hip_xor8(v));
@@ -1493,7 +1493,10 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
     }
 }
 
-#if !defined(MAYA_USE_HIP) || MAYA_HAS_WMMA
+// On wave64 CDNA (gfx90a and family) the tensor-core path uses native MFMA 16x16x16 f16 instead of rocWMMA
+// (which is RDNA-only in this build).  Same FP16 inputs and K order; MFMA's accumulation grouping can shift
+// the last bits, as with the other matrix-core paths.
+#if !defined(MAYA_USE_HIP) || MAYA_HAS_WMMA || defined(MAYA_HIP_WAVE64)
 // the same on the tensor cores (sm_70+; AMD: RDNA 3 / 4's, rocWMMA): 8 warps each 16 rows x 32 outputs, the tiles
 // F16 in shared memory.  RM > 1: a block takes RM x 64 rows (each warp RM x 16), every weight tile decoded once for
 // all of them - an expert's weights decoded once per 64 * RM of its rows, not once per 64 (the decode is most of the
@@ -1503,10 +1506,125 @@ template <int T, bool GATE_UP, int EPI = 0, int RM = 1>
 __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     pdl_wait();
     pdl_trigger();
-#if defined(MAYA_USE_HIP) && !DS4_ROCWMMA
-    __builtin_trap();   // (a device pass for a card without WMMA: never launched there - tc_ok)
+#if defined(MAYA_USE_HIP) && !DS4_ROCWMMA && !defined(MAYA_HIP_WAVE64)
+    __builtin_trap();   // (a device pass for a card without WMMA/MFMA: never launched there - tc_ok)
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     __trap();   // (Pascal: no WMMA, never launched there either - tc_ok)
+#else
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
+    using mf_h4 = _Float16 __attribute__((ext_vector_type(4)));
+    using mf_f4 = float __attribute__((ext_vector_type(4)));
+    constexpr bool TWO = GATE_UP && kBoth<EPI>;   // (gate and up in this pass; EPI 2 / 3: one of them, as wg)
+    constexpr int Q = 2 * RM;                     // 2 row groups of 16 per wavefront
+    constexpr int BR = 64 * RM;                   // rows per block (64 with RM=1)
+    constexpr int ROW_STEP = 32;                  // stride between the two wavefronts' row groups
+    struct Tiles {
+        __half x[BR][kLdT], wg[BN][kLdT], wu[TWO ? BN : 1][kLdT];
+    };
+    __shared__ __align__(32) unsigned char smem[sizeof(Tiles)];
+    __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
+    __shared__ int src[BR];
+    Tiles& Tl = *reinterpret_cast<Tiles*>(smem);
+    const int e = blockIdx.z;
+    const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
+    const int r0 = lo + blockIdx.x * BR;
+    if (r0 >= hi || hi - lo <= a.skip_le) return;
+    if (a.skip_ge > 0 && hi - lo >= a.skip_ge) return;
+    load_tab<T>(tab);
+    const int nr = min(BR, hi - r0);
+    const int c0 = blockIdx.y * BN;
+    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const int K = GATE_UP ? a.n_embd : a.n_ff;
+    const size_t rb = row_bytes_t<T>(K);
+    const int tid = (int) threadIdx.x, wf = tid >> 6, lane = tid & 63;
+    const int l16 = lane & 15, g = lane >> 4;
+    const int wm_ = wf >> 1, wn = (wf & 1) * 2;
+    const int tr = tid >> 2, tq = tid & 3;
+    const int Nout = GATE_UP ? a.n_ff : a.n_embd;
+    for (int t = tid; t < BR; t += kThreads) src[t] = t < nr ? (GATE_UP ? a.idx[r0 + t] : r0 + t) : -1;
+    __syncthreads();
+    mf_f4 fg[Q][2], fu[Q][2];
+#pragma unroll
+    for (int q = 0; q < Q; ++q)
+        for (int j = 0; j < 2; ++j)
+            for (int i = 0; i < 4; ++i) fg[q][j][i] = fu[q][j][i] = 0.0f;
+    for (int kb = 0; kb < K / 32; ++kb) {
+        for (int m = 0; m < (TWO ? 2 : 1); ++m) {
+            __half* dst = m == 0 ? &Tl.wg[tr][tq * 8] : &Tl.wu[tr][tq * 8];
+            if (c0 + tr < Nout) {
+                float w8[8];
+                deq8<T>(blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) dst[i] = __float2half_rn(w8[i]);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) dst[i] = __float2half_rn(0.0f);
+            }
+        }
+#pragma unroll
+        for (int q = 0; q < RM; ++q) {
+            const int xr = q * BR + tr;
+            const int sr = src[xr];
+            if (a.xh_vec) {
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (sr >= 0) v = *reinterpret_cast<const uint4*>(a.xh + (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8);
+                *reinterpret_cast<uint4*>(&Tl.x[xr][tq * 8]) = v;
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    __half v = __float2half_rn(0.0f);
+                    if (sr >= 0) {
+                        const size_t at = (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8 + i;
+                        v = GATE_UP ? __float2half_rn(a.xf[at]) : __ushort_as_half(a.xh[at]);
+                    }
+                    Tl.x[xr][tq * 8 + i] = v;
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+#pragma unroll
+            for (int q = 0; q < Q; ++q) {
+                mf_h4 av;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) av[i] = Tl.x[q * ROW_STEP + wm_ * 16 + l16][kk + 4 * g + i];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    mf_h4 bv;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) bv[i] = Tl.wg[(wn + j) * 16 + l16][kk + 4 * g + i];
+                    fg[q][j] = __builtin_amdgcn_mfma_f32_16x16x16f16(av, bv, fg[q][j], 0, 0, 0);
+                    if (TWO) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) bv[i] = Tl.wu[(wn + j) * 16 + l16][kk + 4 * g + i];
+                        fu[q][j] = __builtin_amdgcn_mfma_f32_16x16x16f16(av, bv, fu[q][j], 0, 0, 0);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    // MFMA D layout: lane l holds row 4*g + i, column l16 of the 16 x 16 tile
+#pragma unroll
+    for (int q = 0; q < Q; ++q) {
+        const int r = q * ROW_STEP + wm_ * 16 + 4 * g;
+        const int c = c0 + wn * 16 + l16;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (r + i >= nr || c + j * 16 >= Nout) continue;
+                const size_t lr = (size_t) (r0 + r + i);
+                const int cc = c + j * 16;
+                const float v = fg[q][j][i];
+                if constexpr (!GATE_UP) a.y[lr * a.ldo + cc] = v;
+                else if constexpr (TWO) a.h[lr * a.ldo + cc] = __half_as_ushort(__float2half_rn(act_out<EPI>(v, fu[q][j][i], a.limit)));
+                else if constexpr (EPI == 2) a.graw[lr * a.n_ff + cc] = v;
+                else a.h[lr * a.ldo + cc] = __half_as_ushort(__float2half_rn(act_split(a.graw[lr * a.n_ff + cc], v, a.limit, a.act)));
+            }
+        }
+    }
 #else
 #if defined(MAYA_USE_HIP)
     namespace wm = rocwmma;
@@ -1665,6 +1783,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
         }
         __syncthreads();
     }
+#endif
 #endif
 }
 #endif
@@ -2533,7 +2652,7 @@ __global__ void __launch_bounds__(kThreads) light_q8_kernel(const float* __restr
     const size_t at = (size_t) b * 32 + lane, qr = (size_t) blockIdx.y;
     const float v = xf != nullptr ? xf[(size_t) idx[lr] * ldx + at] : __half2float(__ushort_as_half(xh[(size_t) lr * ldx + at]));
     float am = fabsf(v);
-#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
     am = fmaxf(am, hip_xor16(am));
     am = fmaxf(am, hip_xor8(am));
     am = fmaxf(am, hip_xor4(am));
@@ -2656,13 +2775,19 @@ __global__ void __launch_bounds__(kThreads) values_kernel(const uint8_t* __restr
 // as ds4_gguf.cu's: sm_70 and later (AMD: RDNA 3 / 4), MAYA_DS4_NO_TC=1 keeps the F32 kernel - per device (the GPUs
 // of a run need not be of one generation: one before sm_70 beside newer ones keeps its F32 kernel)
 bool tc_ok() {
-#if defined(MAYA_USE_HIP) && !MAYA_HAS_WMMA
+#if defined(MAYA_USE_HIP) && !MAYA_HAS_WMMA && !defined(MAYA_HIP_WAVE64)
     return false;
 #else
     static const bool off = [] {
         const char* v = std::getenv("MAYA_DS4_NO_TC");
         return v != nullptr && v[0] == '1';
     }();
+#if defined(MAYA_HIP_WAVE64)
+    static const bool mfma_off = [] {
+        const char* v = std::getenv("DS4_IQ_MFMA");
+        return v != nullptr && v[0] == '0';
+    }();
+#endif
     static std::atomic<int> known[64];   // 0: not asked yet, 1: no, 2: yes
     int dev = 0;
     if (off || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -2670,8 +2795,15 @@ bool tc_ok() {
     if (k == 0) {
 #if defined(MAYA_USE_HIP)
         cudaDeviceProp p{};
+#if defined(MAYA_HIP_WAVE64)
+        // Every arch of a wave64 CDNA build has MFMA 16x16x16 f16
+        const bool ok = !mfma_off && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                        std::strncmp(p.gcnArchName, "gfx", 3) == 0;
+#else
+        cudaDeviceProp p{};
         const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
                         (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || std::strncmp(p.gcnArchName, "gfx12", 5) == 0);
+#endif
 #else
         int major = 0;
         const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 7;
@@ -3261,7 +3393,7 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
     if (rdna_pf::try_launch<T, GU, EPI>(a, grid.z, s)) return;
 #endif
-#if !defined(MAYA_USE_HIP) || MAYA_HAS_WMMA
+#if !defined(MAYA_USE_HIP) || MAYA_HAS_WMMA || defined(MAYA_HIP_WAVE64)
     if (tc_ok()) {
         SetArgs b = a;   // (gate / up: FP16 rows when the caller gave them - set_gate_up's x16)
         b.xh_vec = b.xh != nullptr && ((uintptr_t) b.xh & 15) == 0 && (b.ldx & 7) == 0 ? 1 : 0;

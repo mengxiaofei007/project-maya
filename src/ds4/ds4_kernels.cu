@@ -149,7 +149,7 @@ __device__ __forceinline__ uint16_t f2bf16(float f) {   // round to nearest even
     return (uint16_t) (u >> 16);
 }
 
-#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
 template<int Mask> __device__ __forceinline__ float ds4_lane_swizzle(float v) {
     return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), Mask));
 }
@@ -159,7 +159,7 @@ template<int Ctrl> __device__ __forceinline__ float ds4_lane_dpp(float v) {
 #endif
 
 __device__ __forceinline__ float warp_sum(float v) {
-#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
     v += ds4_lane_swizzle<0x401f>(v);
     v += ds4_lane_swizzle<0x201f>(v);
     v += ds4_lane_swizzle<0x101f>(v);
@@ -172,7 +172,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 #endif
 }
 __device__ __forceinline__ float warp_max(float v) {
-#if defined(MAYA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
     v = fmaxf(v, ds4_lane_swizzle<0x401f>(v));
     v = fmaxf(v, ds4_lane_swizzle<0x201f>(v));
     v = fmaxf(v, ds4_lane_swizzle<0x101f>(v));
@@ -2335,7 +2335,7 @@ __global__ void __launch_bounds__(kThreads) index_score_sdot4_kernel(
             int32_t dot = 0;
 #pragma unroll
             for (int u = 0; u < 8; ++u) {
-#if defined(__gfx906__)
+#if defined(MAYA_HIP_WAVE64)
                 dot = __builtin_amdgcn_sdot4(qp[u], k_i32[u], dot, false);
 #else
                 const int32_t qa = qp[u], kb = k_i32[u];
@@ -9858,4 +9858,3 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
 }
 
 }  // namespace maya::ds4
-
