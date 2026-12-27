@@ -4938,6 +4938,58 @@ __global__ void __launch_bounds__(256) attn_softmax_kernel(const float* __restri
     for (int j = threadIdx.x; j < nkr; j += blockDim.x)
         pr[j] = __float2half_rn(seen(j) ? expf(sr[j] * scale - m) * inv : 0.0f);
 }
+// Same sums as attn_softmax_kernel for nkr <= 8192 (<= 32 values a thread): read S once, keep the expf values in
+// registers and write P once instead of three passes over S and two expf per element.
+__global__ void __launch_bounds__(256) attn_softmax_reg_kernel(const float* __restrict__ S, size_t ldS, int H, int nkr,
+                                                              int k0, const int* __restrict__ pos, int window,
+                                                              const float* __restrict__ mask, size_t ldm, float scale,
+                                                              const float* __restrict__ sinks, __half* __restrict__ P,
+                                                              size_t ldP, int nv) {
+    __shared__ float sh[8];
+    const int r = blockIdx.x, t = r / H, h = r % H;
+    const int p = pos[t];
+    const float* sr = S + (size_t) r * ldS;
+    __half* pr = P + (size_t) r * ldP;
+    const int lo = window > 0 ? max(0, p - window + 1) : 0;
+    auto seen = [&](int j) {
+        if (j >= nv) return false;
+        if (window < 0) return mask[(size_t) t * ldm + j] == 0.0f;
+        const int q = k0 + j;
+        if (q > p || q < lo) return false;
+        return window > 0 || mask[(size_t) t * ldm + j] == 0.0f;
+    };
+    float v[32];
+    float m = sinks ? sinks[h] : -INFINITY;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const int j = threadIdx.x + i * 256;
+        v[i] = j < nkr && seen(j) ? sr[j] * scale : -INFINITY;
+        m = fmaxf(m, v[i]);
+    }
+    m = warp_max(m);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = m;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float x = threadIdx.x < 8 ? sh[threadIdx.x] : -INFINITY;
+        x = warp_max(x);
+        if (threadIdx.x == 0) sh[0] = x;
+    }
+    __syncthreads();
+    m = sh[0];
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        v[i] = v[i] == -INFINITY ? 0.0f : expf(v[i] - m);
+        sum += v[i];
+    }
+    sum = block_sum(sum) + (sinks ? expf(sinks[h] - m) : 0.0f);
+    const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const int j = threadIdx.x + i * 256;
+        if (j < nkr) pr[j] = __float2half_rn(v[i] * inv);
+    }
+}
 // the same a warp a row, for rows of at most 32 N keys: the row read once into registers, the maximum and the sum
 // warp reductions (8 rows a block).  A window layer's row is ~575 keys: a block of 256 threads a row spent its time in
 // three passes' barriers (a V100: ~97 us for 4096 rows of 575)
@@ -8653,6 +8705,15 @@ void attn_softmax(const float* S, size_t ldS, int T, int H, int nkr, int k0, con
     if (T <= 0) return;
     if (nv < 0) nv = nkr;
     static const bool warp_off = (std::getenv("HY4_SOFTMAX_WARP") && std::atoi(std::getenv("HY4_SOFTMAX_WARP")) == 0);
+    static const bool blk_reg = [] {
+        const char* e = std::getenv("HY4_SOFTMAX_BLK_REG");
+        if (e != nullptr) return std::atoi(e) != 0;
+#if defined(MAYA_HIP_WAVE64)
+        return true;   // CDNA2 (MI210): single-pass register-cached softmax is ~2.5% faster on 8K prompts
+#else
+        return false;
+#endif
+    }();
     const int R = T * H;
     const dim3 gw((unsigned) ((R + 7) / 8));
 #define SW_(N) attn_softmax_warp_kernel<N><<<gw, 256, 0, s>>>(S, ldS, R, H, nkr, k0, pos, window, mask, ldm, scale, sinks, \
@@ -8660,6 +8721,9 @@ void attn_softmax(const float* S, size_t ldS, int T, int H, int nkr, int k0, con
     if (!warp_off && nkr <= 32 * 8) SW_(8);
     else if (!warp_off && nkr <= 32 * 20) SW_(20);
     else if (!warp_off && nkr <= 32 * 32) SW_(32);
+    else if (blk_reg && nkr <= 8192)
+        attn_softmax_reg_kernel<<<R, 256, 0, s>>>(S, ldS, H, nkr, k0, pos, window, mask, ldm, scale, sinks, (__half*) P,
+                                                 ldP, nv);
     else
         attn_softmax_kernel<<<R, 256, 0, s>>>(S, ldS, H, nkr, k0, pos, window, mask, ldm, scale, sinks, (__half*) P,
                                              ldP, nv);
