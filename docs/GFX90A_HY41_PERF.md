@@ -247,6 +247,18 @@ Final env-knob sweep on the committed round-5 binary (all neutral or worse than 
 `HY4_SOFTMAX_WARP=0` (91.6 / 1361 / 1512), `HY4_DFLY_CUM_CONF=1` (102.0 / 1376 / 1526, 73% acceptance),
 `HY4_ENGRAM_LRU_MB=256` (103.7 / 1383 / 1530).
 
+### Round 6: token-expert layouts and software prefetch (all negative, no code kept)
+
+- Token-expert layout knobs: `MAYA_IQ_GU_PAIR=0` (96.8 / 1338 / 1523), `MAYA_IQ_DN_PAIR=0`
+  (100.8 / 1382 / 1532), `MAYA_IQ_DN_RW4=0` (103.7 / 1385 / 1536), `MAYA_IQ_MV_ROWS=4` (94.6 / 1384 / 1489)
+  — all neutral or worse than defaults (PAIR/RW4/R=1).
+- Software prefetch of the next IQ2_XXS superblock header in `set_tc_kernel` (volatile load 8 kb steps ahead, to
+  warm L1/L2 during the MFMA loop): 95.2 / 1301 / 1487 and 103.0 / 1348 / 1491 — ~6% slower prompt; the extra
+  volatile load hurts scheduling/barrier overlap.  Inline PTX `prefetch.global.L2` / `ld.global.nc.u32` does not
+  lower to a valid gfx90a instruction with ROCm clang 24.  Reverted.
+- Sanity run of the committed round-5 binary after reverting: 103.4 / 1385 / 1532 tok/s, 70% draft acceptance;
+  `/opt/project-maya` untouched, `project-maya.service` restored (8082 returns 200).
+
 ### Correctness and service
 
 12K-token needle test (`The registration number is ZEBRA-4821.` at the start, ~14K tokens of filler, question at
