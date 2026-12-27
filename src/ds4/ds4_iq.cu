@@ -4766,7 +4766,12 @@ bool mv_rows() {
     if (dev < 0 || dev >= 64) return false;
     if (known[dev] == 0) {
         cudaDeviceProp p;
-        known[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0
+        known[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                             (std::strncmp(p.gcnArchName, "gfx11", 5) == 0
+#if defined(MAYA_HIP_WAVE64)
+                              || std::strncmp(p.gcnArchName, "gfx9", 4) == 0
+#endif
+                                      )
                          ? 1
                          : -1;
     }

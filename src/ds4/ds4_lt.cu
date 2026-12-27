@@ -139,7 +139,7 @@ int pow2_up(int v) {
 }
 // as_lies: gemm_n's operand (la its row stride); loose: the pick by bucket, each exact shape checked once
 bool run(void* stream, bool as_lies, bool loose, bool out_f16, const uint16_t* W, int la, int n, int k,
-         const uint16_t* x, int ldx, int t, void* y, int ldy) {
+         const uint16_t* x, int ldx, int t, void* y, int ldy, float alpha_in = 1.0f) {
     if (off() || t < kMinRows || n <= 0 || k <= 0 || ldx < k || ldy < n || (as_lies && la < n)) return false;
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
@@ -172,7 +172,7 @@ bool run(void* stream, bool as_lies, bool loose, bool out_f16, const uint16_t* W
     if (!d.live) return false;
     Desc desc;
     if (!desc.init(n, k, ldx, t, ldy, as_lies, la, out_f16)) return false;
-    const float alpha = 1.0f, beta = 0.0f;
+    const float alpha = alpha_in, beta = 0.0f;
     hipStream_t s = (hipStream_t) stream;
     const int kind = (as_lies ? 1 : 0) + (loose ? 2 : 0) + (out_f16 ? 4 : 0);
     const Key shape{n, k, ldx, ldy, bucket(t), as_lies ? la : 0, kind};
@@ -406,12 +406,17 @@ bool gemm_n(void* stream, const uint16_t* A, int la, int n, int k, const uint16_
             bool loose) {
     return run(stream, true, loose, false, A, la, n, k, x, ldx, t, y, ldy);
 }
-bool gemm_f16(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, uint16_t* y16, int ldy) {
-    return run(stream, false, false, true, W, 0, n, k, x, ldx, t, y16, ldy);
+bool gemm_f16(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, uint16_t* y16, int ldy,
+              float alpha) {
+    return run(stream, false, false, true, W, 0, n, k, x, ldx, t, y16, ldy, alpha);
 }
 bool gemm_loose_f16(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, uint16_t* y16,
-                    int ldy) {
-    return run(stream, false, true, true, W, 0, n, k, x, ldx, t, y16, ldy);
+                    int ldy, float alpha) {
+    return run(stream, false, true, true, W, 0, n, k, x, ldx, t, y16, ldy, alpha);
+}
+bool gemm_n_f16(void* stream, const uint16_t* A, int la, int n, int k, const uint16_t* x, int ldx, int t,
+                uint16_t* y16, int ldy, bool loose) {
+    return run(stream, true, loose, true, A, la, n, k, x, ldx, t, y16, ldy);
 }
 #else
 void set_store(const char*, const char*) {}
@@ -423,8 +428,9 @@ bool gemm_heads(void*, const uint16_t*, int, int, const uint16_t*, int, int, flo
 }
 bool gemm_loose(void*, const uint16_t*, int, int, const uint16_t*, int, int, float*, int) { return false; }
 bool gemm_n(void*, const uint16_t*, int, int, int, const uint16_t*, int, int, float*, int, bool) { return false; }
-bool gemm_f16(void*, const uint16_t*, int, int, const uint16_t*, int, int, uint16_t*, int) { return false; }
-bool gemm_loose_f16(void*, const uint16_t*, int, int, const uint16_t*, int, int, uint16_t*, int) { return false; }
+bool gemm_f16(void*, const uint16_t*, int, int, const uint16_t*, int, int, uint16_t*, int, float) { return false; }
+bool gemm_loose_f16(void*, const uint16_t*, int, int, const uint16_t*, int, int, uint16_t*, int, float) { return false; }
+bool gemm_n_f16(void*, const uint16_t*, int, int, int, const uint16_t*, int, int, uint16_t*, int, bool) { return false; }
 #endif
 
 }  // namespace maya::ds4::lt

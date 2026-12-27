@@ -22,6 +22,9 @@ bool gemm_loose(void* stream, const uint16_t* W, int n, int k, const uint16_t* x
 /// FP16 rows of ldx, y FP32 rows of ldy.  loose: as gemm_loose.
 bool gemm_n(void* stream, const uint16_t* A, int la, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy,
             bool loose = false);
+/// A-as-it-lies product with FP16 output (FP32 accumulation, beta 0): values GEMMs of an attention.
+bool gemm_n_f16(void* stream, const uint16_t* A, int la, int n, int k, const uint16_t* x, int ldx, int t,
+                uint16_t* y16, int ldy, bool loose = false);
 
 /// FP16-output variant (HIPBLAS_COMPUTE_32F accumulation, FP16 output rows of ldy halves, beta 0): used when
 /// DS4_LT_F16=1 is enabled on HIP.
@@ -30,9 +33,10 @@ bool gemm_n(void* stream, const uint16_t* A, int la, int n, int k, const uint16_
 bool gemm_heads(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy,
                 int H, long long sa, long long sb, long long sc);
 
-bool gemm_f16(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, uint16_t* y16, int ldy);
+bool gemm_f16(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, uint16_t* y16, int ldy,
+              float alpha = 1.0f);
 bool gemm_loose_f16(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, uint16_t* y16,
-                    int ldy);
+                    int ldy, float alpha = 1.0f);
 
 constexpr int kMinRows = 64;   // (fewer: the BLAS's own GEMV-like kernels)
 

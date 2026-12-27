@@ -374,6 +374,66 @@ documentation/evidence corrections plus two env-only proposals worth re-testing 
 
 Final sanity run of the committed HEAD: 103.6 / 1425 / 1609 tok/s, 71% draft acceptance.
 
+### Round 11: short-row head GEMVs and FP16 prompt attention scores/values
+
+On the same MI210 with the same `maya.py --bench` harness (3 consecutive runs, final default binary):
+
+| | round 10 HEAD | round 11 | change |
+|---|---:|---:|---:|
+| decode median (3 x 256) | 103.4 / 103.4 / 103.9 | **108.4 / 108.5 / 108.8** | ~+4.8% |
+| decode aggregate (768 / total ms) | 101.8 / 102.0 / 102.5 | **106.7 / 106.8 / 106.7** | ~+4.7% |
+| prompt 2K (median of 3) | 1424 / 1423 / 1425 | **1460 / 1460 / 1443** | ~+2.1% |
+| prompt 8K (median of 3) | 1589 / 1604 / 1590 | **1641 / 1629 / 1626** | ~+2.4% |
+| DFly2 draft acceptance | 71% | 71% | unchanged |
+
+Final sanity after cleanup: 108.6 tok/s decode (aggregate 107.25), 2K 1459, 8K 1637, 71% acceptance,
+load 22-23 s. 12K needle test passes with the same first 32 greedy tokens as the baseline.
+
+Changes kept:
+
+1. **Short-row head GEMV on CDNA2** (`src/ds4/ds4_iq.cu`, `mv_rows()`): `mv_heads_rows_kernel` (existing,
+   bit-identical kernel measured on gfx1100/Volta) is now enabled by default for `gfx9` wave64.  Hy4's k_b
+   (Q8_0, k=192 -> 6 sub-blocks) and v_b (Q6_K, k=512 -> 16 sub-blocks) previously ran `mv_heads_kernel` with
+   32 lanes a row, leaving 26/32 and 16/32 lanes idle; the short-row kernel packs 4 rows/warp (8 lanes/row) and
+   2 rows/warp (16 lanes/row) with cooperative LDS activation staging.  Interleaved A/B with
+   `MAYA_IQ_MV_RW=0`: decode aggregate 105.8-106.8 vs 102.5-102.8 (`+3.1-4.4%`), prompt unchanged.
+   `MAYA_IQ_MV_RW=0` still disables it.
+2. **FP16 prompt scores + FP16 softmax** (`src/hy4/hy4_model.cu`, `HY4_ATTN_F16S`, default on wave64): score GEMM
+   uses `lt::gemm_loose_f16` with `alpha = scale` (new alpha argument in `ds4_lt`) writing FP16 scores into
+   `gp.sS`, then `attn_softmax_f16` (warp kernel for the window path, wide two-pass half kernel for the indexed
+   dense path) replaces the FP32 scores + FP32 softmax.  Gated to `ts >= 64` so the short decode prefill stays
+   F32 and draft acceptance stays 71%.  Interleaved A/B: 2K 1439 vs 1423 (+1.1%), 8K 1607 vs 1595 (+0.75%).
+3. **FP16 prompt attention values output** (`src/hy4/hy4_model.cu`, `src/ds4/ds4_lt.{hpp,cu}`, `HY4_ATTN_O_F16`,
+   default on): new `lt::gemm_n_f16` writes the values GEMM result into `gp.o` as FP16 (fallback converts an F32
+   temp via `gp.sS` when needed) and v_b `mm_heads` reads it with `in_f16=true`, eliminating the F32 output write
+   and the per-layer `to_f16` pass over `gp.o` (O(T*H*512) values).  Gated to `T >= 64`, short decode prefill and
+   71% draft acceptance unchanged.  Interleaved A/B on top of #2: 8K 1639-1643 vs 1600-1609 (+2.3%), 2K
+   1459-1462 vs 1452-1463 (neutral).
+4. **lt picks** (`pack/lt-picks.txt`, 204 -> 232 lines): 14 `gfx90a/bf16` (loose + F16 output) and 14
+   `gfx90a/nbf16` (n-as-lies loose + F16 output) picked algorithm lines for the new score/value shapes.
+
+Profile of the round-10 HEAD on this machine (kernel trace, prompt ~19.35 s / decode ~8.76 s): prompt
+`set_tc_kernel` 8.1 s (42%), hipBLASLt 6.9 s (36%, scores/values ~2.5 s and large projections ~4.4 s),
+softmax 0.83 s, `to_f16` 0.88 s, HC 0.77 s; decode dense GEMV 3.26 s (`mv_rows` 2.03, `mv_heads` 0.59,
+`mv_kernel` 0.33, `q8_lpr16` 0.32), token experts ~2.0 s, attention 0.55 s, HC ~0.70 s.
+
+Tested and rejected in round 11 (do not repeat):
+
+- Hoisting the B-fragment LDS loads out of the `q` loop in `set_tc_kernel` (wave64 MFMA): no measurable change
+  (the compiler already CSEs them); reverted.
+- `HY4_SWA_STEP=128/256` (larger window attention sub-batches): fewer calls but more masked keys; prompt net
+  neutral; removed the knob.
+- IQ3_XXS gate/up PAIR (`RW=2`) for NE>1: decode aggregate 99.6 vs 102 (-2%); reverted to NE==1.
+- Merging the two funnel shifts in `decode_q6k_u6` / `decode<kQ6_K>` (`sh+lsh`, mathematically equivalent):
+  4 runs slower, decode median 93-98 vs 103; reverted (worse scheduling/register pressure).
+- `hc_post_pre_prompt_kernel` VGPR 116 -> 72 by reloading the updated residual streams from L1/L2 instead of
+  holding `xr[4][MAX_Q]`: kernel 0.727 s vs 0.694 s (extra L2 traffic outweighed 2 -> 3 blocks/CU); reverted.
+- Applying FP16 scores / FP16 values output to short decode prefill (`T` 17/47): draft acceptance dropped
+  71% -> 66%/70% and decode regressed; fixed by the `ts >= 64` / `T >= 64` gates.
+- `MAYA_IQ_Q6K_SH=0` and `MAYA_IQ_Q6K_SH1=0`: decode worse (91.9 / 83.4 median vs 103.4); `--draft-floor`
+  0.65 / 0.75 worse than the default 0.70.
+- `lt::run` per-shape event timing instrumentation (`DS4_LT_TIME`) and the temporary call counters were removed.
+
 ### Correctness and service
 
 12K-token needle test (`The registration number is ZEBRA-4821.` at the start, ~14K tokens of filler, question at
@@ -386,6 +446,7 @@ the end) retrieved `4821` / `ZEBRA-4821`). `/opt/project-maya/build-hip/maya-hy4
 - `src/ds4/ds4_iq.cu`
 - `src/hy4/hy4_kernels.cu`
 - `src/hy4/hy4_model.cu`
+- `src/ds4/ds4_lt.{hpp,cu}` (round 11: alpha on FP16-output GEMMs, `gemm_n_f16`)
 
 - `include/maya/kernels/lane_xor.hpp`
 - `src/ds4/ds4_iq.cu`

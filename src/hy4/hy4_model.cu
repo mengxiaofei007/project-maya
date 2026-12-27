@@ -8794,7 +8794,7 @@ struct Model::Impl {
     }
     bool attn_prompt(Layer& l, Gpu& gp, int t0, int ts, int64_t p0, bool all, float scale, Deq& dq,
                      bool qcat_f16 = false, bool o_f16 = false, bool attn_fp8 = false, const uint8_t* q8_base = nullptr,
-                     int max_rows_hint = 0, int out_T_tot = 0, bool* out_packed = nullptr) {
+                     int max_rows_hint = 0, int out_T_tot = 0, bool* out_packed = nullptr, bool o16_out = false) {
         const int H = l.H, KR = g.kv_row(), KL = g.kv_lora, maxk = g.ix_top_k + g.ix_kpool;
         const int64_t P0 = p0 + t0, k1 = P0 + ts;
         const int64_t k0_raw = l.swa ? std::max<int64_t>(0, P0 - g.n_swa + 1) : 0;
@@ -8951,6 +8951,15 @@ struct Model::Impl {
         const float one = 1.0f, zero = 0.0f;
         const int Tp = W + 1;   // (the profile's names: a prompt step)
         part(gp, "attn: the keys and queries as FP16", Tp);
+        static const bool attn_f16_s = [] {
+            const char* e = std::getenv("HY4_ATTN_F16S");
+            if (e != nullptr) return std::atoi(e) != 0;
+#if defined(MAYA_HIP_WAVE64)
+            return true;   // CDNA2: FP16 scores + single-pass FP16 softmax (~+1% prompt)
+#else
+            return false;
+#endif
+        }();
         bool sc_f16 = false;
 #if !defined(MAYA_USE_HIP)
         if (gp.blas && gp.cc >= 70 && ts * H >= 128 && (nk8 & 7) == 0 && (ldS & 7) == 0) {
@@ -8979,6 +8988,10 @@ struct Model::Impl {
                 } else if (!k::rdna_gemm_f16_tn(K, KR, nk8, KR, q16_ptr, KR, ts * H, gp.sS, ldS, one, zero, gp.s)) {
                     return false;
                 }
+            } else if (attn_f16_s && lt_on && ts >= 64 && (nk8 & 7) == 0 && (ldS & 7) == 0 &&
+                       (size_t) ts * (size_t) H * (size_t) ldS <= gp.sS_n * 2 &&
+                       lt::gemm_loose_f16(gp.s, K, nk8, KR, q16_ptr, KR, ts * H, (uint16_t*) gp.sS, ldS, scale)) {
+                sc_f16 = true;
             } else if (!(lt_on && lt::gemm_loose(gp.s, K, nk8, KR, q16_ptr, KR, ts * H, gp.sS, ldS)) &&
                        cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, nk8, ts * H, KR, &one, K, CUDA_R_16F, KR,
                                     q16_ptr, CUDA_R_16F, KR, &zero, gp.sS, CUDA_R_32F, ldS, CUBLAS_COMPUTE_32F,
@@ -9027,6 +9040,16 @@ struct Model::Impl {
                                                 H, (int) k0, nkr, gp.pos + t0, window, gp.s, use_ht ? out_T_tot : 0,
                                                 use_ht ? t0 : 0);
                 if (ok && use_ht) *out_packed = true;
+            }
+        }
+        if (!ok && o16_out && lt_on) {
+            uint16_t* o16 = (uint16_t*) gp.o + (size_t) t0 * H * KL;
+            if (lt::gemm_n_f16(gp.s, K, KR, KL, nk8, gp.sP, ldS, ts * H, o16, KL, true)) {
+                ok = true;
+            } else if ((size_t) ts * (size_t) H * (size_t) KL <= gp.sS_n &&
+                       lt::gemm_n(gp.s, K, KR, KL, nk8, gp.sP, ldS, ts * H, gp.sS, KL, true)) {
+                k::to_f16(gp.sS, KL, ts * H, KL, o16, KL, gp.s);
+                ok = true;
             }
         }
         if (!ok)
@@ -9484,6 +9507,18 @@ struct Model::Impl {
 #else
             false;
 #endif
+        // CDNA2: the prompt's values GEMM writes gp.o as FP16 (lt::gemm_n_f16) and v_b reads it in FP16 directly,
+        // saving the FP32 output write and the FP32->FP16 conversion pass.  Off-switch: HY4_ATTN_O_F16=0.
+        static const bool attn_o16_env = [] {
+            const char* e = std::getenv("HY4_ATTN_O_F16");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        const bool prompt_o16 =
+            attn_o16_env && T >= 64 && !attn_f16_ok && lt_on && gp.blas != nullptr && !dump && !inject && !l.wrapped() &&
+            !l.ext && !hip_win_wmma && (KL & 7) == 0 && (g.v_mla & 7) == 0 && g.v_mla <= g.k_mla &&
+            l.v_b.type != kBF16 && l.v_b.type != kF32 && l.v_b.type != kF16 &&
+            (size_t) l.v_b.n * (size_t) l.v_b.k * (size_t) H <= gp.wband_n &&
+            (l.ix ? (!fl_ix_check && !use_sparse_in_dense && p0 + T <= dense_max) : !fl_swa_check);
         const uint8_t* q8_base = nullptr;
         const int max_kv_hint =
             l.swa ? (int) std::min<int64_t>((int64_t) deq_rows(), (int64_t) T + (int64_t) g.n_swa + 32)
@@ -9793,7 +9828,8 @@ struct Model::Impl {
                     return;
                 bool opk = false;
                 if (T > W && attn_prompt(l, gp, t0, ts, p0, false, scale, dq, attn_f16_ok, attn_f16_ok, attn_fp8_ok,
-                                         q8_base, max_kv_hint, want_o_packed ? T : 0, want_o_packed ? &opk : nullptr)) {
+                                         q8_base, max_kv_hint, want_o_packed ? T : 0, want_o_packed ? &opk : nullptr,
+                                         prompt_o16)) {
                     ++o_total_cnt;
                     if (opk) ++o_packed_cnt;
                     return;
@@ -9945,7 +9981,8 @@ struct Model::Impl {
                                                     nullptr, gp.pos + t0, 0, scale, l.sinks, gp.o + (size_t) t0 * H * KL, s,
                                                     (int) kv_fmt)) ||
                          attn_prompt(l, gp, t0, ts, p0, true, scale, dq, attn_f16_ok, attn_f16_ok, attn_fp8_ok,
-                                     q8_base, max_kv_hint, want_o_packed ? T : 0, want_o_packed ? &opk_all : nullptr))) {
+                                     q8_base, max_kv_hint, want_o_packed ? T : 0, want_o_packed ? &opk_all : nullptr,
+                                     prompt_o16))) {
                         ++o_total_cnt;
                         if (opk_all) ++o_packed_cnt;
                         // (made there too where the DFly2 drafter needs this layer's picks: see attend)
@@ -10026,7 +10063,8 @@ struct Model::Impl {
                 const int ts = std::min(swa_step, T - t0);
                 bool opk_swa = false;
                 if (T > W && attn_prompt(l, gp, t0, ts, p0, false, scale, dq, attn_f16_ok, attn_f16_ok, attn_fp8_ok,
-                                         q8_base, max_kv_hint, want_o_packed ? T : 0, want_o_packed ? &opk_swa : nullptr)) {
+                                         q8_base, max_kv_hint, want_o_packed ? T : 0, want_o_packed ? &opk_swa : nullptr,
+                                         prompt_o16)) {
                     ++o_total_cnt;
                     if (opk_swa) ++o_packed_cnt;
                     continue;
@@ -10117,7 +10155,12 @@ struct Model::Impl {
                 }
             }
         } else {
-            ok = ok && mm_heads(gp, l.v_b, gp.o, (size_t) H * KL, KL, T, H, gp.ob, (size_t) H * g.v_mla, g.v_mla, vb_pre);
+            if (prompt_o16)
+                ok = ok && mm_heads(gp, l.v_b, (const float*) ((const uint16_t*) gp.o), (size_t) H * KL, KL, T, H,
+                                    gp.ob, (size_t) H * g.v_mla, g.v_mla, vb_pre, true);
+            else
+                ok = ok && mm_heads(gp, l.v_b, gp.o, (size_t) H * KL, KL, T, H, gp.ob, (size_t) H * g.v_mla, g.v_mla,
+                                    vb_pre);
             part(gp, "attn: v_b", T);
             dbg("attn_kqv", l.il, gp, gp.ob, T, (size_t) H * g.v_mla);
             if (inject) ref_cmp("attn_kqv", l.il, gp, gp.ob, (size_t) T * H * g.v_mla, T);
