@@ -242,6 +242,11 @@ Other round-5 experiments (not kept): `HY4_ATTN_HB=8` (`attn2_kernel`, 16-byte l
 aggregate despite 1546 tok/s on 8K; `HY4_ATTN_HB=8 HY4_ATTN_OLD=1` 94.6; `HY4_DENSE_MAX=4096` / `16384`
 (indexed vs dense attention threshold) within run-to-run noise.
 
+Final env-knob sweep on the committed round-5 binary (all neutral or worse than defaults): `HY4_GEMV_AHEAD=0`
+(103.4 / 1375 / 1514), `HY4_GEMV_HIP_AHEAD=0` (100.3 / 1377 / 1526), `HY4_HC_POST_FUSE=0` (90.6 / 1375 / 1527),
+`HY4_SOFTMAX_WARP=0` (91.6 / 1361 / 1512), `HY4_DFLY_CUM_CONF=1` (102.0 / 1376 / 1526, 73% acceptance),
+`HY4_ENGRAM_LRU_MB=256` (103.7 / 1383 / 1530).
+
 ### Correctness and service
 
 12K-token needle test (`The registration number is ZEBRA-4821.` at the start, ~14K tokens of filler, question at
