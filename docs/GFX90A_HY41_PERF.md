@@ -289,6 +289,39 @@ Round-7 proposals tested and rejected (do not repeat):
 - Multi-token HC `fn` reuse (expert #5): already implemented upstream as `hc_post_pre_prompt_bf16_fn16_*tok*`;
   the F32 fallback used here has `MAX_Q=3` (~60 VGPR) and `fn` (393 KB) fits L2, so expected gain is small.
 
+### Round 8: deep expert audit (`e6c91857`, plus negative results)
+
+A second expert subagent reviewed a fresh `rocprofv3 --kernel-trace` (`bench/prof-r7/`, 783k dispatches) and two-pass
+PMC counters (`bench/prof-r7-pmc/`) on the round-7 binary. Clean phase split: decode 11.62 s GPU (211 kernels, ~95%
+busy: dense GEMV ~20%, token experts ~25%, `attn_kernel<1,16>` 787.5 ms, `hc_fin_a_kernel` 345.5 ms); prompt 19.35 s
+GPU (126 kernels, ~99% busy: `set_tc_kernel` 41.8%, hipBLASLt ~26%, `hc_post_pre_prompt_kernel` 701.4 ms,
+`to_f16_vec4_kernel` 672.8 ms).
+
+Kept (`e6c91857`, both bit-exact on wave64):
+
+1. **`attn_kernel` inner loop** (`src/hy4/hy4_kernels.cu:2654`): the 9 `tile[j]` half2 values are converted once into
+   `float vv[18]` and reused in the value accumulation (instead of 9 LDS loads + 18 cvt twice per key), and the
+   uniform online-softmax branch skips one `expf` and 16 multiplies when `s <= m` (and `acc*1 == acc` on the new-max
+   branch). Decode aggregate 99.1 -> 100.4 mean over 4 runs (101.0 / 102.7 / 102.4 / 95.5), 71% draft acceptance,
+   8K prompt 1594 -> 1598. 12K needle PASS.
+2. **`kFinSplitW` 4 -> 1** (`src/hy4/hy4_kernels.cu:1173`, `hc_fin_a_kernel`): 16 blocks/row of 32 threads fills
+   more CUs at decode's small T, same per-warp reduction order. Neutral-to-slightly-positive with #1.
+
+Rejected in round 8 (do not repeat):
+
+- **Bit-exact `hsign8` sign-mask expansion** (`(sg*M)&0x80008000`, exhaustively verified for all 256 codes):
+  reduced `set_tc_kernel<16,true>` VALU 147.36G -> 133.65G (−9.3%) and VGPR 68 -> 64, but prompt stayed at
+  1422–1426 / 1588–1593 (vs 1422–1424 / 1592–1596) and decode dipped slightly.  Concludes `set_tc` is NOT
+  VALU-issue-bound despite the 9.15 VALU/MFMA ratio; reverted.
+- **CDNA2 `emit_f16` fusion** (expert #4, `HY4_CDNA_EMIT_F16`): appeared to give +14% on 2K (1621–1634) and +4.5%
+  on 8K (1663–1670) by fusing `to_f16` into `hc_post_pre_prompt` and setting `x16_made`/`x16_ptr`, but **fails
+  the 12K needle test even at ~4K tokens** (both with aliased `gp.xh16` and with a dedicated non-overlapping
+  `cur16 = gp.xh16 + T*E` region plus `x16_ptr` routing in `mm`).  The F16 output metadata/reuse path is not
+  equivalent to `to_f16` on this model; do not enable without a full correctness fix.
+- **`kTile` shrink for `attn_kernel`**: LDS 37,376 B is large, but VGPR 68 with 512 threads already caps at 1
+  block/CU; shrinking LDS cannot raise occupancy and the kernel is VALU-saturated.
+- Decode Q6_K GEMV micro-opts and indexer: <1% expected, not attempted.
+
 ### Correctness and service
 
 12K-token needle test (`The registration number is ZEBRA-4821.` at the start, ~14K tokens of filler, question at
