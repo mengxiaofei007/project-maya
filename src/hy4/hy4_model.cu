@@ -8603,6 +8603,20 @@ struct Model::Impl {
             const uint16_t* xh_ptr = in_f16 ? (const uint16_t*) x : gp.xh16;
             if (!in_f16) k::to_f16(x, ldt, T, (int) (ldh * (H - 1) + M.k), gp.xh16, ldt, gp.s);
             const float one = 1.0f, zero = 0.0f;
+            static const bool batch_heads = [] {
+                const char* e = std::getenv("HY4_LT_BATCH_HEADS");
+                if (e != nullptr) return std::atoi(e) != 0;
+#if defined(MAYA_HIP_WAVE64)
+                return true;   // CDNA2 (MI210): strided-batched head GEMMs beat H per-head products
+#else
+                return false;
+#endif
+            }();
+            if (lt_on && batch_heads && !out_f16 && T >= lt::kMinRows && H >= 2 && H <= 256 && ldt <= (size_t) INT_MAX &&
+                ldyh <= (size_t) INT_MAX && ldh <= (size_t) INT_MAX &&
+                lt::gemm_heads(gp.s, wh, M.n, M.k, xh_ptr, (int) ldt, T, y, (int) ldyt, H, (long long) per,
+                               (long long) ldh, (long long) ldyh))
+                return true;
             if (lt_on) {   // (AMD: a head a product - false at the first head: the BLAS's batched GEMM for them all)
                 int h = 0;
                 while (h < H && lt::gemm(gp.s, wh + (size_t) h * per, M.n, M.k, xh_ptr + (size_t) h * ldh, (int) ldt,

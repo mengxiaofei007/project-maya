@@ -25,6 +25,11 @@ bool gemm_n(void* stream, const uint16_t* A, int la, int n, int k, const uint16_
 
 /// FP16-output variant (HIPBLAS_COMPUTE_32F accumulation, FP16 output rows of ldy halves, beta 0): used when
 /// DS4_LT_F16=1 is enabled on HIP.
+/// Strided-batched W^T x over H heads: A (k x n col-major, head stride sa), B (k x t, stride sb), C (n x t, stride sc).
+/// Faster than H separate gemm calls on CDNA2 when each head alone leaves the CU under-occupied.
+bool gemm_heads(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy,
+                int H, long long sa, long long sb, long long sc);
+
 bool gemm_f16(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, uint16_t* y16, int ldy);
 bool gemm_loose_f16(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, uint16_t* y16,
                     int ldy);
