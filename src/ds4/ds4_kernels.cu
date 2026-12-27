@@ -4098,6 +4098,173 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_mma_kernel(const float* 
 }
 #endif   // !MAYA_USE_HIP
 
+// ---------------------------------------------------------------- sparse attention on wave64 CDNA matrix cores
+// sparse_attn_mfma_kernel: 16 heads a block, 16 rows a tile, four waves: each wave a 128-wide quarter of the dots' 512
+// dimensions and 128 output columns (eight 16-column tiles).  The query (F32) and the softmax probabilities each a
+// BF16 high + low part (two products, ~16 bits of mantissa), the staged BF16 rows exact; the same arithmetic and order
+// as sparse_attn_mma_kernel on CUDA.  MFMA 16x16x16 bf16 operand layout (lane l, item i < 4): A[row = l % 16]
+// [k = 4 (l / 16) + i], B[k = 4 (l / 16) + i][col = l % 16], D[row = 4 (l / 16) + i][col = l % 16].
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
+#if defined(__gfx90a__) || defined(__gfx942__) || defined(__gfx950__)
+#define DS4_ATTN_MFMA 1
+typedef int16_t ds4_mf_b4 __attribute__((ext_vector_type(4)));
+typedef float ds4_mf_f4 __attribute__((ext_vector_type(4)));
+__device__ __forceinline__ ds4_mf_f4 attn_mfma_bf16(ds4_mf_b4 a, ds4_mf_b4 b, ds4_mf_f4 c) {
+    return __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b, c, 0, 0, 0);
+}
+#endif
+__global__ void __launch_bounds__(kThreads) sparse_attn_mfma_kernel(const float* __restrict__ q,
+                                                                    const uint16_t* __restrict__ win,
+                                                                    const uint8_t* __restrict__ ckv,
+                                                                    const int* __restrict__ sel, int sel_stride,
+                                                                    AttnRows ar, const float* __restrict__ sink,
+                                                                    int heads, float scale, float* __restrict__ out) {
+    pdl_wait();
+    pdl_trigger();
+#if defined(DS4_ATTN_MFMA)
+    constexpr int d = 512, R = 16, LD = d + 4;   // (row stride 1032 bytes: 8-byte aligned, banks a row apart)
+    const int t = blockIdx.y, hb = blockIdx.x * R;
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63, l16 = lane & 15, g = lane >> 4;
+    int n_win, n_sel, w0;
+    if (ar.gen) {
+        const long long ta = ar.t0 + t, pa = ar.p0 + ta;
+        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        w0 = (int) first;
+        n_win = (int) (ar.win + ta - first + 1);
+        n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
+    } else {
+        n_win = ar.nwin[t], n_sel = ar.nsel[t], w0 = ar.win0[t];
+    }
+    const int* sl = sel + (size_t) t * sel_stride;
+    const size_t crow = kv_row_bytes(kKvFp4, d);
+    __shared__ __align__(16) uint16_t tile[R * LD];
+    __shared__ float sc[4][R][R];
+    __shared__ __align__(16) uint16_t ph[R][R], pl[R][R];
+    __shared__ float sm_[R], den_[R], resc_[R], qmx[4][4][R], qi_[4][R];
+    const float* qp = q + ((size_t) t * heads + hb + l16) * d + wave * 128 + 4 * g;
+    float qv[8][4];
+    float mx = 0.0f;
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+        const float4 v = *(const float4*) (qp + 16 * kk);
+        qv[kk][0] = v.x; qv[kk][1] = v.y; qv[kk][2] = v.z; qv[kk][3] = v.w;
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    qmx[wave][g][l16] = mx;
+    if (tid < R) { sm_[tid] = -INFINITY; den_[tid] = 0.0f; }
+    __syncthreads();
+    mx = fmaxf(fmaxf(qmx[wave][0][l16], qmx[wave][1][l16]), fmaxf(qmx[wave][2][l16], qmx[wave][3][l16]));
+    int ex = 0;
+    if (mx > 0.0f) { frexpf(mx, &ex); ex = max(-60, min(60, 14 - ex)); }
+    const float f = ldexpf(1.0f, ex);
+    if (g == 0) qi_[wave][l16] = ldexpf(1.0f, -ex);
+    ds4_mf_b4 qh[8], ql[8];
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float v = qv[kk][i] * f;
+            const uint16_t hi = f2bf_rn(v);
+            qh[kk][i] = (int16_t) hi;
+            ql[kk][i] = (int16_t) f2bf_rn(v - bf16f(hi));
+        }
+    ds4_mf_f4 acc[8];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) acc[nt] = ds4_mf_f4{0, 0, 0, 0};
+    const int total = n_win + n_sel;
+    const int sr = tid >> 4, part = tid & 15;
+    uint2* const dst = (uint2*) (tile + sr * LD + part * 32);
+    for (int t0 = 0; t0 < total; t0 += R) {
+        const int n = min(R, total - t0);
+        uint4 dec[4];
+        if (sr >= n) {
+            dec[0] = dec[1] = dec[2] = dec[3] = make_uint4(0, 0, 0, 0);
+        } else {
+            const int j = t0 + sr;
+            if (j < n_win) {
+                int widx = w0 + j;
+                if (ar.tree && widx >= ar.win) widx = ar.win + (int) ar.anc[t][widx - ar.win];
+                const uint4* src = (const uint4*) (win + (size_t) widx * d + part * 32);
+                dec[0] = src[0]; dec[1] = src[1]; dec[2] = src[2]; dec[3] = src[3];
+            } else {
+                unpack32(ckv + (size_t) sl[j - n_win] * crow, part, dec);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            dst[2 * i] = make_uint2(dec[i].x, dec[i].y);
+            dst[2 * i + 1] = make_uint2(dec[i].z, dec[i].w);
+        }
+        __syncthreads();
+        ds4_mf_f4 dot = ds4_mf_f4{0, 0, 0, 0};
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const ds4_mf_b4 b = *(const ds4_mf_b4*) (&tile[l16 * LD + wave * 128 + kk * 16 + 4 * g]);
+            dot = attn_mfma_bf16(qh[kk], b, dot);
+            dot = attn_mfma_bf16(ql[kk], b, dot);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = 4 * g + i;
+            sc[wave][row][l16] = dot[i] * qi_[wave][row];
+        }
+        __syncthreads();
+        {
+            const int r = tid >> 4, col = tid & 15;
+            const bool valid = col < n;
+            float v = sc[0][r][col] + sc[1][r][col] + sc[2][r][col] + sc[3][r][col];
+            v = valid ? v * scale : -INFINITY;
+            float m = v;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o, 16));
+            const float old_m = sm_[r], new_m = fmaxf(old_m, m);
+            const float p = valid ? expf(v - new_m) : 0.0f;
+            float sum = p;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o, 16);
+            ph[r][col] = f2bf_rn(p);
+            pl[r][col] = f2bf_rn(p - bf16f(ph[r][col]));
+            if (col == 0) {
+                const float ts = old_m == -INFINITY ? 0.0f : expf(old_m - new_m);
+                resc_[r] = ts; den_[r] = den_[r] * ts + sum; sm_[r] = new_m;
+            }
+        }
+        __syncthreads();
+        const ds4_mf_b4 a_hi = *(const ds4_mf_b4*) (&ph[l16][4 * g]);
+        const ds4_mf_b4 a_lo = *(const ds4_mf_b4*) (&pl[l16][4 * g]);
+        float rs[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) rs[i] = resc_[4 * g + i];
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[nt][i] *= rs[i];
+            const int c = wave * 128 + nt * 16 + l16;
+            ds4_mf_b4 bv;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) bv[i] = (int16_t) tile[(4 * g + i) * LD + c];
+            acc[nt] = attn_mfma_bf16(a_hi, bv, acc[nt]);
+            acc[nt] = attn_mfma_bf16(a_lo, bv, acc[nt]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = 4 * g + i;
+        const float den = den_[r] + expf(sink[hb + r] - sm_[r]);
+        const float inv = den > 0.0f ? 1.0f / den : 0.0f;
+        float* o = out + ((size_t) t * heads + hb + r) * d + wave * 128 + l16;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) o[nt * 16] = acc[nt][i] * inv;
+    }
+#else
+    (void) q, (void) win, (void) ckv, (void) sel, (void) sel_stride, (void) ar, (void) sink, (void) heads, (void) scale,
+            (void) out;
+    __trap();
+#endif
+}
+#endif   // defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
+
 // the ring's rows are kKvFp8: E4M3 codes, a UE8M0 scale per 32 (decoded: exactly the BF16 values they were made from)
 // a window buffer's row (dst) of position p: the ring's row decoded, zeros before position 0
 __device__ __forceinline__ void ring_row_to_ext(const uint8_t* __restrict__ ring, uint16_t* __restrict__ dst, long long p,
@@ -8509,6 +8676,27 @@ bool attn_few(int T, int sel_stride, const AttnScratch* scr) {
     return T <= kAttnScratchT && attn_scr_fits(T, sel_stride, scr);
 }
 
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
+// sparse_attn_mfma_kernel's device: a CDNA card with MFMA BF16 (gfx90a / gfx942 / gfx950), unless DS4_ATTN_MFMA=0
+static bool attn_mfma_now() {
+    static const bool off = std::getenv("DS4_ATTN_MFMA") != nullptr && std::atoi(std::getenv("DS4_ATTN_MFMA")) == 0;
+    static std::atomic<int> known[64];
+    int dev = 0;
+    if (off || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int v = known[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        cudaDeviceProp p{};
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                        (std::strncmp(p.gcnArchName, "gfx90a", 6) == 0 || std::strncmp(p.gcnArchName, "gfx942", 6) == 0 ||
+                         std::strncmp(p.gcnArchName, "gfx950", 6) == 0);
+        v = ok ? 2 : 1;
+        if (v == 2)
+            std::fprintf(stderr, "ds4: sparse attention on the wave64 matrix cores (MFMA BF16, %s)\n", p.gcnArchName);
+        known[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 2;
+}
+#endif
 bool sparse_attn_wmma_ready(int heads, int d) {
     return d == 512 && heads > 0 && (heads % 16) == 0 && attn_wmma_now();
 }
@@ -8527,6 +8715,13 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
                    sink, heads, d, scale, out, Finish());
         return;
     }
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
+    if (d == 512 && heads > 0 && (heads % 16) == 0 && attn_mfma_now()) {
+        pdl_launch(sparse_attn_mfma_kernel, dim3(heads / 16, T), kThreads, 0, s, q, win, (const uint8_t*) ckv, sel,
+                   sel_stride, a, sink, heads, scale, out);
+        return;
+    }
+#endif
     if (heads_per_block == kAttnWmma) {   // (a prompt chunk: the matrix cores where there are, else as 0)
         static_assert(kThreads == 256, "the WMMA kernel's softmax: a thread a (head, row) of 16 x 16");
         if (attn_wmma_now() && heads % 16 == 0) {
