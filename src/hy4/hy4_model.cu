@@ -2707,7 +2707,7 @@ struct Model::Impl {
     int ta() const { return attn_sub > 0 && attn_sub < Tc ? attn_sub : Tc; }
     // --chunk auto: the chunks tried above kChunkBase, largest first (hy4_plan.hpp's chunk_pick)
     static constexpr int kChunkBase = 1024;
-    static constexpr int kChunks[2] = {4096, 2048};
+    static constexpr int kChunks[3] = {8192, 4096, 2048};
     static constexpr int kStage = 128;   // (a prompt's streamed experts a pass)
     static constexpr int kPs = 96;       // (HY4_PSTREAM: experts a pass, at most - its second buffer's slots)
     char ps_route[160] = {0};           // (its INFO line about the route)
@@ -6591,9 +6591,9 @@ struct Model::Impl {
             if (o.trial && (opt.mtp || opt.dfly2) && !o.mtp && !o.dfly2) return true;   // (a drafting trial: nothing to time)
             char cb[320];
             if (chunk_auto) {
-                std::snprintf(cb, sizeof cb, "INFO prompt chunk: %d tokens (auto: the largest of %d / %d / %d this VRAM "
+                std::snprintf(cb, sizeof cb, "INFO prompt chunk: %d tokens (auto: the largest of %d / %d / %d / %d this VRAM "
                               "holds beside the model, its cache and the pictures; --chunk N sets one)", c, kChunks[0],
-                              kChunks[1], kChunkBase);
+                              kChunks[1], kChunks[2], kChunkBase);
                 info.push_back(cb);
             }
             if (dense_max != kDenseBase || de || span_free > dense_max) {

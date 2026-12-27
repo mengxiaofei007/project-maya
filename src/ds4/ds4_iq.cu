@@ -1561,12 +1561,13 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     constexpr bool fast_iq2 = kFastIq2 || kFastIq3;
     constexpr int BR = BM * RM;
     constexpr int Q = 2 * RM;   // 16-row groups per wavefront (2 per 64-row block)
+    constexpr int kLdTile = 32;   // halves a row: 8 x 8-byte chunks, XOR-swizzled by row (5 blocks/CU on MI210)
     struct Tiles {
-        __half x[BR][kLdT], wg[BN][kLdT], wu[TWO ? BN : 1][kLdT];
+        __half x[BR][kLdTile], wg[BN][kLdTile], wu[TWO ? BN : 1][kLdTile];
     };
     __shared__ __align__(32) unsigned char smem[sizeof(Tiles)];
     __shared__ __align__(16) uint32_t tab[fast_iq2 ? 1 : (Ty<T>::TAB > 0 ? Ty<T>::TAB : 1)];
-    __shared__ int src[BR];
+    __shared__ int src[RM == 1 ? 1 : BR];
     Tiles& Tl = *reinterpret_cast<Tiles*>(smem);
     const int e = blockIdx.z;
     const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
@@ -1587,8 +1588,10 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     const int wm_ = wf >> 1, wn = (wf & 1) * 2;
     const int tr = tid >> 2, tq = tid & 3;
     const int Nout = GATE_UP ? a.n_ff : a.n_embd;
-    for (int t = tid; t < BR; t += kThreads) src[t] = t < nr ? (GATE_UP ? a.idx[r0 + t] : r0 + t) : -1;
-    __syncthreads();
+    if constexpr (RM > 1) {
+        for (int t = tid; t < BR; t += kThreads) src[t] = t < nr ? (GATE_UP ? a.idx[r0 + t] : r0 + t) : -1;
+        __syncthreads();
+    }
     mf_f4 fg[Q][2], fu[Q][2];
 #pragma unroll
     for (int q = 0; q < Q; ++q)
@@ -1596,7 +1599,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
             for (int i = 0; i < 4; ++i) fg[q][j][i] = fu[q][j][i] = 0.0f;
     for (int kb = 0; kb < K / 32; ++kb) {
         for (int m = 0; m < (TWO ? 2 : 1); ++m) {
-            __half* dst = m == 0 ? &Tl.wg[tr][tq * 8] : &Tl.wu[tr][tq * 8];
+            __half* dst = m == 0 ? &Tl.wg[tr][0] : &Tl.wu[tr][0];
             union {
                 uint4 v;
                 __half h[8];
@@ -1648,17 +1651,23 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
             } else {
                 u.v = make_uint4(0u, 0u, 0u, 0u);
             }
-            *reinterpret_cast<uint4*>(dst) = u.v;
+            const int sw = (tr >> 1) & 7;
+            const int c0w = (2 * tq) ^ sw, c1w = (2 * tq + 1) ^ sw;
+            *reinterpret_cast<uint2*>(dst + 4 * c0w) = make_uint2(u.v.x, u.v.y);
+            *reinterpret_cast<uint2*>(dst + 4 * c1w) = make_uint2(u.v.z, u.v.w);
         }
 #pragma unroll
         for (int qb = 0; qb < RM; ++qb) {
             if (qb >= nrm) break;
             const int xr = qb * BM + tr;
-            const int sr = src[xr];
+            const int sr = RM == 1 ? (tr < nr ? (GATE_UP ? a.idx[r0 + tr] : r0 + tr) : -1) : src[xr];
+            const int sw = (xr >> 1) & 7;
+            __half* xrow = &Tl.x[xr][0];
             if (a.xh_vec) {
                 uint4 v = make_uint4(0u, 0u, 0u, 0u);
                 if (sr >= 0) v = *reinterpret_cast<const uint4*>(a.xh + (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8);
-                *reinterpret_cast<uint4*>(&Tl.x[xr][tq * 8]) = v;
+                *reinterpret_cast<uint2*>(xrow + 4 * ((2 * tq) ^ sw)) = make_uint2(v.x, v.y);
+                *reinterpret_cast<uint2*>(xrow + 4 * ((2 * tq + 1) ^ sw)) = make_uint2(v.z, v.w);
             } else {
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
@@ -1667,7 +1676,8 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
                         const size_t at = (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8 + j;
                         v = GATE_UP ? __float2half_rn(a.xf[at]) : __ushort_as_half(a.xh[at]);
                     }
-                    Tl.x[xr][tq * 8 + j] = v;
+                    const int cc = (tq * 8 + j) >> 2;
+                    xrow[4 * (cc ^ sw) + (j & 3)] = v;
                 }
             }
         }
@@ -1677,18 +1687,21 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
 #pragma unroll
             for (int q = 0; q < Q; ++q) {
                 if ((q >> 1) >= nrm || q * 32 + wm_ * 16 >= nr) continue;
-                mf_h4 av;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) av[i] = Tl.x[q * 32 + wm_ * 16 + l16][kk + 4 * g + i];
+                const int ch = (kk >> 2) + g;
+                const int rowA = q * 32 + wm_ * 16 + l16;
+                union { uint2 u; mf_h4 h; } la;
+                la.u = *reinterpret_cast<const uint2*>(&Tl.x[rowA][4 * (ch ^ ((rowA >> 1) & 7))]);
+                mf_h4 av = la.h;
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    mf_h4 bv;
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) bv[i] = Tl.wg[(wn + j) * 16 + l16][kk + 4 * g + i];
+                    const int rowB = (wn + j) * 16 + l16;
+                    union { uint2 u; mf_h4 h; } lb;
+                    lb.u = *reinterpret_cast<const uint2*>(&Tl.wg[rowB][4 * (ch ^ ((rowB >> 1) & 7))]);
+                    mf_h4 bv = lb.h;
                     fg[q][j] = __builtin_amdgcn_mfma_f32_16x16x16f16(av, bv, fg[q][j], 0, 0, 0);
                     if (TWO) {
-#pragma unroll
-                        for (int i = 0; i < 4; ++i) bv[i] = Tl.wu[(wn + j) * 16 + l16][kk + 4 * g + i];
+                        lb.u = *reinterpret_cast<const uint2*>(&Tl.wu[rowB][4 * (ch ^ ((rowB >> 1) & 7))]);
+                        bv = lb.h;
                         fu[q][j] = __builtin_amdgcn_mfma_f32_16x16x16f16(av, bv, fu[q][j], 0, 0, 0);
                     }
                 }

@@ -1233,6 +1233,64 @@ __global__ void __launch_bounds__(128) hc_fin_a_kernel(const float* __restrict__
     ss = warp_sum(ss);
     if (lane == 0) wsum[(size_t) t * 16 + w] = ss;
 }
+// HC=4 specialization of hc_fin_a_kernel: Hy4's hyper-connection count (the four inactive channels of the generic
+// kernel cost registers and predicated FMAs; this is the same arithmetic and reduction order for hc == 4).
+__global__ void __launch_bounds__(128) hc_fin_a4_kernel(const float* __restrict__ x, int E,
+                                                       const float* __restrict__ part, const float* __restrict__ scale,
+                                                       const float* __restrict__ base, float eps, float hc_eps,
+                                                       float mag, float* __restrict__ cur, float* __restrict__ post,
+                                                       float* __restrict__ mix_out, float* __restrict__ wsum) {
+    constexpr int kPer = 8, kBd = 512, HC = 4;
+    const int t = blockIdx.y, w = blockIdx.x * kFinSplitW + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int vt = w * 32 + lane;
+    __shared__ float s_mix[kMaxM + 1], s_pre[HC];
+    __shared__ float s_part[kHcBlocks * (kMaxM + 1)];
+    const int HE = HC * E;
+    const float* xt = x + (size_t) t * HE;
+    float xa[kPer][HC];
+#pragma unroll
+    for (int q = 0; q < kPer; ++q) {
+        const int d = vt + q * kBd;
+#pragma unroll
+        for (int j = 0; j < HC; ++j) xa[q][j] = d < E ? xt[(size_t) j * E + d] : 0.0f;
+    }
+    constexpr int kNp = kHcBlocks * (kMaxM + 1);
+    for (int i = threadIdx.x; i < kNp; i += blockDim.x) s_part[i] = maya::kernels::ld_l2(part + (size_t) t * kNp + i);
+    __syncthreads();
+    if ((int) threadIdx.x <= kMaxM) {
+        float v = 0.0f;
+        for (int b = 0; b < kHcBlocks; ++b) v += s_part[b * (kMaxM + 1) + threadIdx.x];
+        s_mix[threadIdx.x] = v;
+    }
+    __syncthreads();
+    if ((int) threadIdx.x < HC) {
+        const int j = threadIdx.x;
+        const float r = 1.0f / sqrtf(s_mix[kMaxM] / (float) HE + eps);
+        const float m0 = s_mix[j] * r;
+        s_pre[j] = sigmoidf_(m0 * scale[0] + base[j]) + hc_eps;
+        if (blockIdx.x == 0) {
+            if (mix_out) mix_out[(size_t) t * (2 * HC) + j] = m0;
+            const float m1 = s_mix[HC + j] * r;
+            if (mix_out) mix_out[(size_t) t * (2 * HC) + HC + j] = m1;
+            post[(size_t) t * HC + j] = sigmoidf_(m1 * scale[1] + base[HC + j]) * mag + hc_eps;
+        }
+    }
+    __syncthreads();
+    float ss = 0.0f, pre[HC];
+#pragma unroll
+    for (int j = 0; j < HC; ++j) pre[j] = s_pre[j];
+#pragma unroll
+    for (int q = 0; q < kPer; ++q) {
+        float v = 0.0f;
+#pragma unroll
+        for (int j = 0; j < HC; ++j) v = fmaf(pre[j], xa[q][j], v);
+        ss += v * v;
+        const int d = vt + q * kBd;
+        if (d < E) cur[(size_t) t * E + d] = v;
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) wsum[(size_t) t * 16 + w] = ss;
+}
 __global__ void __launch_bounds__(256) hc_fin_b_kernel(float* __restrict__ cur, int E, const float* __restrict__ wsum,
                                                        const float* __restrict__ nw, float neps, const Q8Out q8) {
     const int t = blockIdx.y, lane = threadIdx.x & 31;
@@ -1491,6 +1549,121 @@ __global__ void __launch_bounds__(256) hc_post_norm_part_kernel(float* __restric
             const float v = m < nm || m == kMaxM ? warp_sum(acc[m]) : 0.0f;
             if (lane == 0) sh[warp][m] = v;
         }
+        __syncthreads();
+        if ((int) threadIdx.x <= kMaxM) {
+            float v = 0.0f;
+            for (int q = 0; q < 8; ++q) v += sh[q][threadIdx.x];
+            part[((size_t) t * kHcBlocks + b) * (kMaxM + 1) + threadIdx.x] = v;
+            if (b + kPostBlocks < kHcBlocks)
+                part[((size_t) t * kHcBlocks + b + kPostBlocks) * (kMaxM + 1) + threadIdx.x] = 0.0f;
+        }
+        if (t + (int) gridDim.y < T) __syncthreads();
+    }
+}
+// HC=4 specialization of hc_post_norm_part_kernel (same products, sums and store order for hc == 4).
+template <bool BYEL>
+__global__ void __launch_bounds__(256) hc_post_norm_part4_kernel(float* __restrict__ x, int T, int E,
+                                                                 const float* __restrict__ y,
+                                                                 const float* __restrict__ post,
+                                                                 const float* __restrict__ w, float eps,
+                                                                 const float* __restrict__ fn,
+                                                                 float* __restrict__ part) {
+    constexpr int HC = 4, NM = 2 * HC;
+    __shared__ float sh[8][kMaxM + 1];
+    const int b = blockIdx.x, HE = HC * E;
+    const int per_one = (E + kPostBlocks - 1) / kPostBlocks, d_one = b * per_one + (int) threadIdx.x;
+    const bool one = per_one <= (int) blockDim.x;
+    const int d0 = b * per_one, d1 = min(E, d0 + per_one);
+    const bool in_one = one && d_one < d1;
+    const float w_one = in_one ? w[d_one] : 0.0f;
+    for (int t = (int) blockIdx.y; t < T; t += (int) gridDim.y) {
+        const float* yt = y + (size_t) t * E;
+        const float y_one = in_one ? yt[d_one] : 0.0f;
+        float xs_one[HC];
+#pragma unroll
+        for (int j = 0; j < HC; ++j) xs_one[j] = in_one ? x[((size_t) t * HC + j) * E + d_one] : 0.0f;
+        float ss = 0.0f;
+        if (E <= 4 * 4 * (int) blockDim.x) {
+            float4 yv[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = ((int) threadIdx.x + j * (int) blockDim.x) * 4;
+                yv[j] = d < E ? *(const float4*) (yt + d) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                if (((int) threadIdx.x + j * (int) blockDim.x) * 4 < E) {
+                    const float4 v = yv[j];
+                    ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+                }
+        } else {
+            for (int d = threadIdx.x * 4; d < E; d += blockDim.x * 4) {
+                const float4 v = *(const float4*) (yt + d);
+                ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        ss = block_sum(ss);
+        const float r = 1.0f / sqrtf(ss / (float) E + eps);
+        float* xt = x + (size_t) t * HE;
+        float pw[HC];
+#pragma unroll
+        for (int j = 0; j < HC; ++j) pw[j] = post[(size_t) t * HC + j];
+        float acc[NM + 1];
+#pragma unroll
+        for (int m = 0; m <= NM; ++m) acc[m] = 0.0f;
+        auto accum = [&](int idx, float nx) {
+            acc[NM] = fmaf(nx, nx, acc[NM]);
+            if constexpr (BYEL) {
+                const float4* f4 = (const float4*) (fn + (size_t) idx * NM);
+#pragma unroll
+                for (int m = 0; m < NM; m += 4) {
+                    const float4 wv = f4[m / 4];
+                    acc[m] = fmaf(wv.x, nx, acc[m]);
+                    acc[m + 1] = fmaf(wv.y, nx, acc[m + 1]);
+                    acc[m + 2] = fmaf(wv.z, nx, acc[m + 2]);
+                    acc[m + 3] = fmaf(wv.w, nx, acc[m + 3]);
+                }
+            } else {
+#pragma unroll
+                for (int m = 0; m < NM; ++m) acc[m] = fmaf(fn[(size_t) m * HE + idx], nx, acc[m]);
+            }
+        };
+        if (one) {
+            if (d_one < d1) {
+                const float v = y_one * r * w_one;
+#pragma unroll
+                for (int j = 0; j < HC; ++j) {
+                    const int idx = j * E + d_one;
+                    const float nx = xs_one[j] + v * pw[j];
+                    xt[idx] = nx;
+                    accum(idx, nx);
+                }
+            }
+        } else {
+            for (int d = d0 + (int) threadIdx.x; d < d1; d += blockDim.x) {
+                const float v = yt[d] * r * w[d];
+#pragma unroll
+                for (int j = 0; j < HC; ++j) {
+                    const int idx = j * E + d;
+                    const float nx = xt[idx] + v * pw[j];
+                    xt[idx] = nx;
+                    accum(idx, nx);
+                }
+            }
+        }
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#pragma unroll
+        for (int m = 0; m < NM; ++m) {
+            const float v = warp_sum(acc[m]);
+            if (lane == 0) sh[warp][m] = v;
+        }
+        {
+            const float v = warp_sum(acc[NM]);
+            if (lane == 0) sh[warp][kMaxM] = v;
+        }
+#pragma unroll
+        for (int m = NM; m < kMaxM; ++m)
+            if (lane == 0) sh[warp][m] = 0.0f;
         __syncthreads();
         if ((int) threadIdx.x <= kMaxM) {
             float v = 0.0f;
@@ -7497,8 +7670,12 @@ bool hc_pre(const float* x, int T, int hc, int E, const float* fn, const float* 
         if (split && norm_w != nullptr && E <= 512 * 8 && E % 32 == 0 && T <= 4096) {
             float* wsum = hc_wsum_buf(T);
             if (wsum) {
-                hc_fin_a_kernel<<<dim3(16 / kFinSplitW, (unsigned) T), 32 * kFinSplitW, 0, s>>>(
-                    x, hc, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum);
+                if (hc == 4)
+                    hc_fin_a4_kernel<<<dim3(16 / kFinSplitW, (unsigned) T), 32 * kFinSplitW, 0, s>>>(
+                        x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum);
+                else
+                    hc_fin_a_kernel<<<dim3(16 / kFinSplitW, (unsigned) T), 32 * kFinSplitW, 0, s>>>(
+                        x, hc, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum);
                 hc_fin_b_kernel<<<dim3((unsigned) ((E + 255) / 256), (unsigned) T), 256, 0, s>>>(cur, E, wsum, norm_w,
                                                                                                norm_eps, q8);
                 check("hc_pre");
@@ -7687,7 +7864,12 @@ bool hc_post_norm_part(float* x, int T, int hc, int E, const float* y, const flo
         return false;
     }
     const unsigned gy = (unsigned) std::min(T, 65535);
-    if (fn_by_element)
+    if (hc == 4) {
+        if (fn_by_element)
+            hc_post_norm_part4_kernel<true><<<dim3(kPostBlocks, gy), 256, 0, s>>>(x, T, E, y, post, w, eps, next_fn, part);
+        else
+            hc_post_norm_part4_kernel<false><<<dim3(kPostBlocks, gy), 256, 0, s>>>(x, T, E, y, post, w, eps, next_fn, part);
+    } else if (fn_by_element)
         hc_post_norm_part_kernel<true><<<dim3(kPostBlocks, gy), 256, 0, s>>>(x, T, hc, E, y, post, w, eps, next_fn, part);
     else
         hc_post_norm_part_kernel<false><<<dim3(kPostBlocks, gy), 256, 0, s>>>(x, T, hc, E, y, post, w, eps, next_fn, part);

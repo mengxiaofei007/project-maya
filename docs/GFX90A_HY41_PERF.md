@@ -434,11 +434,72 @@ Tested and rejected in round 11 (do not repeat):
   0.65 / 0.75 worse than the default 0.70.
 - `lt::run` per-shape event timing instrumentation (`DS4_LT_TIME`) and the temporary call counters were removed.
 
+### Round 12: swizzled set_tc tiles, HC=4 specialization, auto 8192 prompt chunk
+
+Baseline: round-11 HEAD `e77211f9` (same machine, default config; official round-11 medians 108.4/108.5/108.8
+decode, aggregate 106.7/106.8/106.7, 2K 1460/1460/1443, 8K 1641/1629/1626, 71% draft acceptance).  Round-12
+final default configuration (4 consecutive runs, auto chunk = 8192 chosen by the planner):
+
+| | round 11 HEAD | round 12 final | change |
+|---|---:|---:|---:|
+| decode median (3 x 256) | 108.4 / 108.5 / 108.8 | **111.5 / 111.5 / 111.5 / 112.0** | ~+2.7% |
+| decode aggregate (768 / total ms) | 106.7 / 106.8 / 106.7 | **109.78 / 109.91 / 109.90 / 109.94** | ~+3.0% |
+| prompt 2K (median of 3) | 1460 / 1460 / 1443 | **1503 / 1501 / 1502** (+ auto1 1505) | ~+2.9% |
+| prompt 8K (median of 3) | 1641 / 1629 / 1626 | **1771 / 1773 / 1759** (+ auto1 1768) | ~+7.9-8.5% |
+| DFly2 draft acceptance | 71% | 71% | unchanged |
+
+Final 12K needle test PASS; with the same script the answer is identical to the round-11 binary.  The service
+remains stopped and `/opt/project-maya/build-hip/maya-hy4` (original v1.2.43) is untouched.
+
+Changes kept:
+
+1. **Swizzled, smaller `set_tc_kernel` tiles** (`src/ds4/ds4_iq.cu`, wave64): `kLdT` 40 -> `kLdTile = 32` with
+   XOR swizzling of 8-byte chunks (`sw = (row >> 1) & 7`, chunk `c -> c ^ sw`) and no `src` shared array for
+   `RM == 1`.  LDS drops from 15,872 B to ~12.3 KB, allowing 5 blocks/CU instead of 4; prompt 2K ~+2.8%,
+   8K neutral (the earlier un-swizzled 32/-33 attempts were -25%/-55% from bank conflicts/unaligned rows).
+2. **HC=4 specialized kernels** (`src/hy4/hy4_kernels.cu`): `hc_fin_a4_kernel` and
+   `hc_post_norm_part4_kernel<BYEL>`, dispatched when `hc == 4` (Hy4's hyper-connection count).  They remove the
+   four dead channels (`j = 4..7`) and shrink the accumulator array from 17 to 9 slots; decode aggregate improved
+   ~+2.5-3% in an interleaved A/B against the same chunk-8192 binary (106.58-106.85 -> 107.86-110.14), with the
+   same arithmetic and reduction order (needle answer identical to round 11).
+3. **Auto prompt chunk includes 8192** (`src/hy4/hy4_model.cu`): `kChunks = {8192, 4096, 2048}` above
+   `kChunkBase = 1024`; `chunk_pick` still falls back whenever the larger plan does not keep the layout/vision
+   fields.  On this MI210, 262144 context and all routed experts resident, 8192 fits (8.8 GB prompt buffer,
+   1826 MiB free with the 1024 MiB reserve) and makes an 8K prompt a single prefill chunk instead of two.
+   Result: 8K prompt +7.9-8.5%, 2K +~0.4%, decode unchanged.  Warm-up/load grows from ~22-23 s to ~27 s
+   because the warm-up chunk is larger.
+4. **Pack `lt-picks.txt` 232 -> 249 lines**: 17 new `gfx90a` picks with row bucket 8192 were auto-measured by the
+   engine on the first chunk-8192 run and persisted in the pack (`bench/lt-picks-249.txt` is a workspace snapshot).
+
+Rejected in round 12 (do not repeat):
+
+- `__launch_bounds__(kThreads, 4)` on `set_tc_kernel`: neutral prompt (2K 1463 / 8K 1645), reverted.
+- Cross-kb software prefetch of raw weights/x in `set_tc_kernel`: neutral (2K 1471 / 8K 1635), reverted.
+- `kLdT = 33` (unaligned LDS rows): prompt collapsed to 2K 608 / 8K 744; `kLdT = 32` without swizzle:
+  2K 1064 / 8K 1253 (bank conflicts).  Only swizzled 32 works.
+- Q6_K `mv_rows_kernel` R=2/R=4 with shared activation staging (`MAYA_IQ_Q6K_R=2/4`): decode aggregate
+  102.7 / 98.2 vs 106.7, reverted.
+- Q6_K `mv_rows_kernel` cross-kb weight prefetch (both loop orders tried): aggregate 104.1-105.1 vs 106.7,
+  reverted (register pressure/barrier scheduling outweighed latency hiding).
+- `HY4_ROUTER_WARP=1` (agg 102.19), `HY4_ROUTER_SORT=1` (104.52), `HY4_RMS_SPLIT=0` (99.32),
+  `HY4_HC_SPLIT=0` (99.23): all worse than default.
+- Draft length/floor sweep: `--draft 8/12/15` 63% acceptance, agg 101.0-101.5; `--draft 4` 102.5; `--draft 6`
+  105.8; `--draft 12 --draft-floor 0.5` 97.15; floors 0.66/0.68/0.72/0.74 gave agg 108.15/109.37/109.9/
+  109.52, none better than default 0.70.  Default draft 5, floor 0.70 kept.
+- `attn_kernel` `kTile = 16` alone and with `__launch_bounds__(512, 2)`: decode 111.8-111.9 vs 111.5 (noise),
+  reverted.
+
+Profile notes (kernel trace on the round-12 build): decode GPU work ~6.6 s in a 3-answer trace is
+`dense_gemv` 2.69 s (41%), token experts 1.61 s (24%), other 1.29 s (20%; largest: `kv_store_q8` 0.146 s,
+`group_par2` 0.097 s, `router_bitonic` 0.092 s, `rms_a/b` 0.160 s, `attn_combine` 0.087 s, `moe_sum` 0.083 s),
+HC 0.44 s (6.7%), `attn_kernel` 0.43 s (6.5%).  Prompt (~18.2 s GPU) is still dominated by `set_tc` 7.02 s
+(39%) and hipBLASLt 6.86 s (38%), then other 1.81 s, HC 0.80 s, softmax 0.68 s, to_f16 0.62 s.
+
 ### Correctness and service
 
 12K-token needle test (`The registration number is ZEBRA-4821.` at the start, ~14K tokens of filler, question at
-the end) retrieved `4821` / `ZEBRA-4821`). `/opt/project-maya/build-hip/maya-hy4` was never modified;
-`project-maya.service` was restored to the original binary and `http://127.0.0.1:8082/` returns 200.
+the end) retrieved `4821` / `ZEBRA-4821`.  `/opt/project-maya/build-hip/maya-hy4` was never modified;
+`project-maya.service` remains stopped (per the round-10 request) and the original binary is intact.
 
 ## Files changed
 
