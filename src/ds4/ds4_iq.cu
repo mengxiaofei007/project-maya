@@ -1593,7 +1593,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
         for (int kk = 0; kk < 32; kk += 16) {
 #pragma unroll
             for (int q = 0; q < Q; ++q) {
-                if ((q >> 1) >= nrm) continue;
+                if ((q >> 1) >= nrm || q * 32 + wm_ * 16 >= nr) continue;
                 mf_h4 av;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) av[i] = Tl.x[q * 32 + wm_ * 16 + l16][kk + 4 * g + i];
@@ -1616,7 +1616,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     // MFMA D layout: lane l holds row 4 g + i, column l16 of its 16 x 16 tile
 #pragma unroll
     for (int q = 0; q < Q; ++q) {
-        if ((q >> 1) >= nrm) continue;
+        if ((q >> 1) >= nrm || q * 32 + wm_ * 16 >= nr) continue;
         const int r = q * 32 + wm_ * 16 + 4 * g;
         const int cb = c0 + wn * 16 + l16;
 #pragma unroll
@@ -2481,6 +2481,11 @@ static int rows_a_warp(int max_n, int max_c, bool q6 = false) {
     static const int env = std::getenv("MAYA_IQ_MV_ROWS") ? std::atoi(std::getenv("MAYA_IQ_MV_ROWS")) : 0;
     if (env == 1 || env == 2 || env == 4) return env;
     const int sms = dev_sm_count();
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
+    // CDNA wave64: 1 row a warp (mv_rows_kernel R=1 keeps VGPRs ~52 and occupancy high, with the cooperative
+    // shared-memory activation staging); R=2 measured ~6% slower on gfx90a's decode.
+    return 1;
+#endif
 #if defined(MAYA_USE_HIP)
     // On RDNA wave32, 2 rows/warp shares activation loads across both rows even for T=1 decode (bit-exact).
     if (max_c == 1 && sms > 0 && max_n / 2 >= 4 * sms) return 2;
@@ -3560,8 +3565,10 @@ static int tc_rows_mult() {   // (set_tc_kernel's RM for this device: DS4_IQ_TC_
     return k;
 #endif
 }
-#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
+#if defined(MAYA_USE_HIP) && (MAYA_HAS_WMMA || defined(MAYA_HIP_WAVE64))
 const int* mmq_host_bounds_ptr();
+#endif
+#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
 #include "ds4_rdna_pf.inc"
 #endif
 
@@ -3995,7 +4002,7 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
     const int lmax = light_max_rows(a.max_rows);
     if (lmax <= 0) return false;
     LightCompact lc;
-#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
+#if defined(MAYA_USE_HIP) && (MAYA_HAS_WMMA || defined(MAYA_HIP_WAVE64))
     static const bool compact_on = [] {
         const char* e = std::getenv("DS4_LIGHT_COMPACT");
         if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
@@ -4873,7 +4880,7 @@ void set_persist(int on) { g_persist_set.store(on < 0 ? -1 : on != 0 ? 1 : 0, st
 namespace {
 thread_local int mmq_rows = 0;
 thread_local const int* mmq_host_bounds = nullptr;
-#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
+#if defined(MAYA_USE_HIP) && (MAYA_HAS_WMMA || defined(MAYA_HIP_WAVE64))
 const int* mmq_host_bounds_ptr() { return mmq_host_bounds; }
 #endif
 }

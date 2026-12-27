@@ -84,6 +84,44 @@ effective on MI210.
 - `ix_score_wmma` is gated to `MAYA_RDNA_WMMA` so the indexer keeps its scalar `ix_score` kernel on wave64 (the
   indexer is ~0.6 s of the prompt profile; porting it is left for later).
 
+## Round 2: decode GEMV occupancy and MFMA tile refinements
+
+Same `maya.py --bench` harness; values are medians of the 3 x 256 decode runs and the 2K/8K prompt runs.
+
+| | round 1 branch | round 2 | change |
+|---|---:|---:|---:|
+| decode (tokens/s) | 84.6 (74.0-116.9) | 90.6 (78.2-124.6) | +7.1% |
+| prompt 2K (tokens/s) | 1349 | 1345 | noise |
+| prompt 8K (tokens/s) | 1484 | 1490 | noise |
+
+Changes kept in this round (`src/ds4/ds4_iq.cu`):
+
+- **Decode GEMV rows per warp = 1 on wave64**: `rows_a_warp()` now returns 1 on `MAYA_HIP_WAVE64`.  On MI210 the
+  `R=1` Q6_K path runs `mv_rows_kernel<T, NC, 1, false, true, true>` with cooperative shared-memory activation
+  staging; VGPRs drop from ~91 (R=2) to ~52, doubling resident blocks per CU (2 -> 4).  `MAYA_IQ_MV_ROWS=1/2/4`
+  still overrides.
+- **MFMA tile loader skips empty 16-row groups**: `set_tc_kernel`'s MFMA path now guards both the MFMA loop and
+  the output store with `q * 32 + wm_ * 16 >= nr`.  Partial row blocks (common on 2K prompts where mean rows per
+  expert is 64) no longer compute padded rows; bit-identical results.
+- **Light expert compaction enabled on wave64** (`DS4_LIGHT_COMPACT`): the `MAYA_HAS_WMMA` guard around the active
+  expert compaction was widened to `MAYA_HIP_WAVE64`; on the prompt path (`MmqRowsScope` sets bounds) it skips the
+  empty light launches.  Neutral-to-slightly-positive on the benchmark.
+- Token expert profiling markers were added under the existing `HY4_PROF` switch (`experts: token ...` parts).
+
+Diagnostics from this round (useful for the next person):
+
+- With `HY4_PROF=1 HY4_DFLY_GRAPH=0`, prompt expert gate/up 7.1 s + down 3.7 s.  Replacing `deq8` with zeros in
+  `set_tc_kernel` drops gate/up to 3.84 s and down to 2.02 s: **weight dequantization is ~46% of the prompt expert
+  time**, the rest is MFMA/LDS/barriers (~60% of MI210 FP16 peak on the real rows).
+- Tested and reverted: decoding 16 values/thread (`2 threads/row`, fewer header loads) was slower (7.39 s vs 7.09 s
+  gate/up) because each warp then touches 32 rows instead of 16 and loses global-load coalescing.  Header sharing
+  via `__shfl_sync` was written but not benchmarked before handover.
+- `kLdT=44` (88 B LDS row stride, bank-conflict free) gave no measurable prompt gain and slightly hurt down; reverted
+  to 40.
+- Decode env knobs `MAYA_IQ_MV_REG=0` (91.1), `MAYA_IQ_Q8_WIDE=0` (89.5), `MAYA_IQ_Q8_LPR16=0` (91.4),
+  `MAYA_IQ_MV_SPLIT16=0` (90.9), `MAYA_IQ_MV_HOLD=0/2` (86.1/84.0) are all within noise or worse than the default
+  90.6.
+
 ## Negative results (tested, not enabled)
 
 - `HY4_WC_LT=1` (cached rows through hipBLASLt): no change (1317 / 1484 vs 1311 / 1483).
@@ -110,7 +148,7 @@ cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DMAYA_BUILD_TESTS=OFF -DCMAKE_HIP_ARCHITECTURES=gfx90a -DQ4_HIP_ARCHITECTURES=gfx90a \
   -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm \
   -DMAYA_GGML_DIR=/path/to/llama.cpp
-cmake --build build-hip --target maya-hy4 -j 16
+cmake --build build-hip --target maya-hy4 -j $(nproc)   # 64 cores on the MI210 host
 ```
 
 Note: `maya.py --bench` runs `ROOT/build-hip/maya-hy4` (where `ROOT` is the directory of the `maya.py` in use),
