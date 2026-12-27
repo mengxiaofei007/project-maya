@@ -21096,6 +21096,11 @@ float Model::draft_floor_default() const {
         }
     }
     const float gpu_frac = tot > 0 ? (float) on_gpu / (float) tot : 1.0f;
+#if defined(MAYA_HIP_WAVE64)
+    // CDNA2 (MI210) with DFly2.1 and all routed experts GPU-resident: bench-tuned floor (0.70 gives ~70% draft
+    // acceptance and the best decode throughput; 0.45 wastes verify rounds on low-confidence drafts).
+    if (gpu_frac >= 0.9f) return 0.70f;
+#endif
     // 100% GPU-resident -> 0.45f; <=30% GPU-resident (heavy CPU lane) -> 0.58f
     const float t = std::max(0.0f, std::min(1.0f, (0.90f - gpu_frac) / 0.60f));
     return 0.45f + 0.13f * t;

@@ -21,6 +21,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #endif
 
 #include <cuda_fp16.h>
@@ -1500,6 +1501,42 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
 // once per 64 (the decode is most of the tile's work); each output's sums in the same order (the same MMAs over the
 // same K steps): the same bits
 constexpr int kLdT = 40;
+// CDNA wave64: F16-converted iq2xxs_grid / iq3xxs_grid in read-only global memory, loaded via __ldg in the MFMA
+// prompt expert tiles.  Keeping the grid out of shared memory frees 4 KB LDS per block (15.6 KB, headroom for 4
+// blocks/CU on MI210's 64 KB LDS).
+#if defined(MAYA_HIP_WAVE64)
+__device__ uint4 g_iq2xxs_half[256];
+__device__ uint4 g_iq3xxs_half[256];
+static void init_fast_grids() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        uint4 h[256];
+        const uint64_t* g = (const uint64_t*) iq2xxs_grid;
+        for (int i = 0; i < 256; ++i) {
+            const uint8_t* p = (const uint8_t*) &g[i];
+            __half2 a = __floats2half2_rn((float) p[0], (float) p[1]);
+            __half2 b = __floats2half2_rn((float) p[2], (float) p[3]);
+            __half2 c = __floats2half2_rn((float) p[4], (float) p[5]);
+            __half2 d = __floats2half2_rn((float) p[6], (float) p[7]);
+            h[i].x = *reinterpret_cast<const uint32_t*>(&a);
+            h[i].y = *reinterpret_cast<const uint32_t*>(&b);
+            h[i].z = *reinterpret_cast<const uint32_t*>(&c);
+            h[i].w = *reinterpret_cast<const uint32_t*>(&d);
+        }
+        (void) cudaMemcpyToSymbol(g_iq2xxs_half, h, sizeof(h));
+        const uint32_t* g3 = (const uint32_t*) iq3xxs_grid;
+        for (int i = 0; i < 256; ++i) {
+            const uint8_t* p = (const uint8_t*) &g3[i];
+            __half2 a = __floats2half2_rn((float) p[0], (float) p[1]);
+            __half2 b = __floats2half2_rn((float) p[2], (float) p[3]);
+            h[i].x = *reinterpret_cast<const uint32_t*>(&a);
+            h[i].y = *reinterpret_cast<const uint32_t*>(&b);
+            h[i].z = h[i].w = 0;
+        }
+        (void) cudaMemcpyToSymbol(g_iq3xxs_half, h, sizeof(h));
+    });
+}
+#endif
 template <int T, bool GATE_UP, int EPI = 0, int RM = 1>
 __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     pdl_wait();
@@ -1517,13 +1554,18 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     using mf_h4 = _Float16 __attribute__((ext_vector_type(4)));
     using mf_f4 = float __attribute__((ext_vector_type(4)));
     constexpr bool TWO = GATE_UP && kBoth<EPI>;
+    // CDNA wave64: use the F16-converted grids (as the CUDA kFastIq2 path), then the inner loop is four __hmul2 +
+    // sign-bit XORs instead of 8 float grid loads, multiplies, sign selects and cvts.
+    constexpr bool kFastIq2 = (T == kIQ2_XXS);
+    constexpr bool kFastIq3 = (T == kIQ3_XXS);
+    constexpr bool fast_iq2 = kFastIq2 || kFastIq3;
     constexpr int BR = BM * RM;
     constexpr int Q = 2 * RM;   // 16-row groups per wavefront (2 per 64-row block)
     struct Tiles {
         __half x[BR][kLdT], wg[BN][kLdT], wu[TWO ? BN : 1][kLdT];
     };
     __shared__ __align__(32) unsigned char smem[sizeof(Tiles)];
-    __shared__ __align__(16) uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
+    __shared__ __align__(16) uint32_t tab[fast_iq2 ? 1 : (Ty<T>::TAB > 0 ? Ty<T>::TAB : 1)];
     __shared__ int src[BR];
     Tiles& Tl = *reinterpret_cast<Tiles*>(smem);
     const int e = blockIdx.z;
@@ -1531,7 +1573,9 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     const int r0 = lo + blockIdx.x * BR;
     if (r0 >= hi || hi - lo <= a.skip_le) return;
     if (a.skip_ge > 0 && hi - lo >= a.skip_ge) return;
-    load_tab<T>(tab);
+    if constexpr (!fast_iq2) {
+        load_tab<T>(tab);
+    }
     const int nr = min(BR, hi - r0);
     const int nrm = (nr + BM - 1) / BM;
     const int c0 = blockIdx.y * BN;
@@ -1558,10 +1602,49 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
                 __half h[8];
             } u;
             if (c0 + tr < Nout) {
-                float w8[8];
-                deq8<T>(blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
+                const uint8_t* row = blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2] + (size_t) (c0 + tr) * rb;
+                if constexpr (fast_iq2) {
+                    if constexpr (kFastIq3) {
+                        const uint8_t* blk = row + (size_t) (kb >> 3) * Ty<T>::B;
+                        const uint8_t* qs = blk + 2;
+                        const int ib3 = kb & 7;
+                        const uint32_t aux = ld2(qs + 64 + 4 * ib3);
+                        const uint32_t v = (aux >> (7 * tq)) & 127u, sg = v | ((__popc(v) & 1u) << 7);
+                        const __half2 dl2 = __float2half2_rn(h2f(blk) * (float) (2 * (int) (aux >> 28) + 1) * 0.25f);
+                        const uint4 g0 = __ldg(g_iq3xxs_half + qs[8 * ib3 + 2 * tq]);
+                        const uint4 g1 = __ldg(g_iq3xxs_half + qs[8 * ib3 + 2 * tq + 1]);
+                        const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&g0.x), dl2);
+                        const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&g0.y), dl2);
+                        const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&g1.x), dl2);
+                        const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&g1.y), dl2);
+                        u.v = make_uint4(
+                            (*reinterpret_cast<const uint32_t*>(&h0)) ^ (((sg & 0x01u) << 15) | ((sg & 0x02u) << 30)),
+                            (*reinterpret_cast<const uint32_t*>(&h1)) ^ (((sg & 0x04u) << 13) | ((sg & 0x08u) << 28)),
+                            (*reinterpret_cast<const uint32_t*>(&h2)) ^ (((sg & 0x10u) << 11) | ((sg & 0x20u) << 26)),
+                            (*reinterpret_cast<const uint32_t*>(&h3)) ^ (((sg & 0x40u) << 9)  | ((sg & 0x80u) << 24)));
+                    } else {
+                        const uint8_t* blk = row + (size_t) (kb >> 3) * Ty<T>::B;
+                        const uint8_t* q = blk + 2 + 8 * (kb & 7);
+                        const uint32_t a1 = ld2(q + 4);
+                        const uint4 g = __ldg(g_iq2xxs_half + q[tq]);
+                        const uint32_t v = (a1 >> (7 * tq)) & 127u, sg = v | ((__popc(v) & 1u) << 7);
+                        const __half2 dl2 = __float2half2_rn(h2f(blk) * (float) (2 * (int) (a1 >> 28) + 1) * 0.125f);
+                        const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&g.x), dl2);
+                        const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&g.y), dl2);
+                        const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&g.z), dl2);
+                        const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&g.w), dl2);
+                        u.v = make_uint4(
+                            (*reinterpret_cast<const uint32_t*>(&h0)) ^ (((sg & 0x01u) << 15) | ((sg & 0x02u) << 30)),
+                            (*reinterpret_cast<const uint32_t*>(&h1)) ^ (((sg & 0x04u) << 13) | ((sg & 0x08u) << 28)),
+                            (*reinterpret_cast<const uint32_t*>(&h2)) ^ (((sg & 0x10u) << 11) | ((sg & 0x20u) << 26)),
+                            (*reinterpret_cast<const uint32_t*>(&h3)) ^ (((sg & 0x40u) << 9)  | ((sg & 0x80u) << 24)));
+                    }
+                } else {
+                    float w8[8];
+                    deq8<T>(row, kb, tq, tab, w8);
 #pragma unroll
-                for (int j = 0; j < 8; ++j) u.h[j] = __float2half_rn(w8[j]);
+                    for (int j = 0; j < 8; ++j) u.h[j] = __float2half_rn(w8[j]);
+                }
             } else {
                 u.v = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -2206,8 +2289,13 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
 //  most 1024 wide): the rows' sub-blocks decoded first and each column's activations loaded beside its dots, not all
 //  the columns' at once - Q6_K 3 blocks an SM with it (attn_output 16384 -> 3072, 5 columns 110 -> 94 us; attn_q_b
 //  1024 -> 16384 51 -> 43 us; Q8_0 8192 -> 3072, 8 columns 83 -> 72 us).  3072-wide rows of 5-6 columns: as before)
+#if defined(MAYA_HIP_WAVE64)
+#define MV_Q6K_MAX_BLOCKS 4
+#else
+#define MV_Q6K_MAX_BLOCKS 3
+#endif
 template <int T, int NC, int R, bool WIDE = false, bool HOLD = (NC >= 8), bool SH_X = false>
-__global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 : 1) mv_rows_kernel(const Jobs J) {
+__global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? MV_Q6K_MAX_BLOCKS : 1) mv_rows_kernel(const Jobs J) {
     pdl_wait();
     pdl_trigger();
     const MvJob& b = J.j[blockIdx.y];
@@ -3803,6 +3891,9 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 #endif
 #if !defined(MAYA_USE_HIP) || MAYA_HAS_WMMA || defined(MAYA_HIP_WAVE64)
     if (tc_ok()) {
+#if defined(MAYA_HIP_WAVE64)
+        init_fast_grids();
+#endif
         SetArgs b = a;   // (gate / up: FP16 rows when the caller gave them - set_gate_up's x16)
         b.xh_vec = b.xh != nullptr && ((uintptr_t) b.xh & 15) == 0 && (b.ldx & 7) == 0 ? 1 : 0;
         // Request max shared-memory carveout (96 KB on Volta sm_70) once per device for both RM=1 and RM=2
