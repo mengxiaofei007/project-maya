@@ -2877,7 +2877,7 @@ __global__ void __launch_bounds__(256) attn2_kernel(const float* __restrict__ q,
 constexpr int kWR = 16, kWDS = 576 + 8;   // (the tile's rows; a row's stride in F16 values: 16-byte reads on other banks)
 // (AMD: registers for 8 waves a SIMD - two blocks of 512 threads a WGP rather than one at the 200 the compiler takes
 //  on its own: the kernel waits on its loads and barriers, so the second block hides them)
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) && defined(MAYA_RDNA_WMMA)
 #define HY4_WMMA_OCC __attribute__((amdgpu_waves_per_eu(8)))
 #else
 #define HY4_WMMA_OCC
@@ -3056,6 +3056,180 @@ __global__ void __launch_bounds__(256 * G) HY4_WMMA_OCC attn_wmma_kernel(const f
             const float mr = m_run[h], M = sinks ? fmaxf(mr, sinks[hb + h]) : mr, f = expf(mr - M);
             const float dn = den[h] * f + (sinks ? expf(sinks[hb + h] - M) : 0.0f);
             out[((size_t) t * H + hb + h) * 512 + wp * 64 + nt * 16 + m16] = dn > 0.0f ? acc[nt][i] * f / dn : 0.0f;
+        }
+#elif defined(MAYA_HIP_WAVE64)
+    // Wave64 CDNA (gfx90a and family): the same work on MFMA 16x16x16 f16.  256 threads a group are 4 wavefronts
+    // (64 lanes); a wavefront's lane l = 16 l16 + g holds rows 4 g .. 4 g + 3 of its 16 x 16 tile at column l16
+    // (MFMA's A/B/D layouts).  Wavefront w handles the latent's 128 dimensions w * 128 .. + 128 (8 k-steps) and the
+    // rotated part's 512 + 16 w (the 9th); for the weighted sums it handles 128 output dimensions (8 tiles of 16).
+    // Queries and probabilities split into F16 high / low parts as the RDNA path; tile, staging and softmax the same.
+    using mf_h4 = _Float16 __attribute__((ext_vector_type(4)));
+    using mf_f4 = float __attribute__((ext_vector_type(4)));
+    constexpr int NT = 256 * G, NQ = (kWR * 72 + NT - 1) / NT;
+    constexpr int PS = kWR + 4;
+    const int g = G == 1 ? 0 : (int) (threadIdx.x >> 8), lt = (int) (threadIdx.x & 255);
+    const int hb = (blockIdx.x * G + g) * 16, t = blockIdx.y;
+    int n, lo = 0;
+    const int* kt = nullptr;
+    if (keys) {
+        n = nk[t];
+        kt = keys + (size_t) t * ldk;
+    } else {
+        const int pt = pos[t];
+        lo = window > 0 ? max(0, pt - window + 1) : 0;
+        n = pt - lo + 1;
+    }
+    __shared__ __align__(16) _Float16 tile[kWR * kWDS];
+    __shared__ float sp_[G][4][kWR * kWR];
+    __shared__ float pr_[G][16 * PS];
+    __shared__ float m_run_[G][16], den_[G][16], tsc_[G][16];
+    float(*sp)[kWR * kWR] = sp_[g];
+    float* pr = pr_[g];
+    float *m_run = m_run_[g], *den = den_[g], *tsc = tsc_[g];
+    const int lane = lt & 63, wf = lt >> 6, l16 = lane & 15, gg = lane >> 4;
+    mf_h4 qa[9], qb[9];
+    {
+        const float* qh = q + ((size_t) t * H + hb + l16) * 576;
+#pragma unroll
+        for (int kk = 0; kk < 9; ++kk) {
+            const int d0 = kk < 8 ? wf * 128 + kk * 16 : 512 + wf * 16;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float v = qh[d0 + 4 * gg + i];
+                const _Float16 h = (_Float16) v;
+                qa[kk][i] = h;
+                qb[kk][i] = (_Float16) (v - (float) h);
+            }
+        }
+    }
+    if (lt < 16) {
+        m_run[lt] = -1e30f;
+        den[lt] = 0.0f;
+    }
+    __syncthreads();
+    mf_f4 acc[8];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[nt][i] = 0.0f;
+    uint4 nx[NQ];
+    auto fetch = [&](int f0) {
+#pragma unroll
+        for (int k = 0; k < NQ; ++k) {
+            const int i = (int) threadIdx.x + k * NT, r = i / 72, w = i % 72;
+            if (i >= kWR * 72 || f0 + r >= n) continue;
+            const int p = kt ? kt[f0 + r] : lo + f0 + r, row = ring > 0 ? p % ring : p;
+            if (!Q8) {
+                nx[k] = ((const uint4*) cache_v)[(size_t) row * 72 + w];
+            } else {
+                const uint8_t* rp = (const uint8_t*) cache_v + (size_t) row * rb;
+                if (w < 64) {
+                    const uint2 b = *(const uint2*) (rp + 8 * w);
+                    nx[k].x = b.x;
+                    nx[k].y = b.y;
+                    nx[k].z = *(const uint16_t*) (rp + 512 + 2 * (w >> 2));
+                } else {
+                    nx[k] = *(const uint4*) (rp + 544 + 16 * (w - 64));
+                }
+            }
+        }
+    };
+    auto stage = [&](int f0) {
+#pragma unroll
+        for (int k = 0; k < NQ; ++k) {
+            const int i = (int) threadIdx.x + k * NT, r = i / 72, w = i % 72;
+            if (i >= kWR * 72) continue;
+            uint4* dst = (uint4*) (tile + r * kWDS) + w;
+            if (f0 + r >= n) {
+                *dst = make_uint4(0u, 0u, 0u, 0u);
+            } else if (!Q8 || w >= 64) {
+                *dst = nx[k];
+            } else {
+                const float d = (float) __builtin_bit_cast(_Float16, (unsigned short) nx[k].z);
+                const uint32_t b[2] = {nx[k].x, nx[k].y};
+                _Float16 o[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) o[j] = (_Float16) (d * (float) (int8_t) ((b[j >> 2] >> (8 * (j & 3))) & 0xff));
+                *dst = *(const uint4*) o;
+            }
+        }
+    };
+    fetch(0);
+    for (int t0 = 0; t0 < n; t0 += kWR) {
+        const int nr = min(kWR, n - t0);
+        stage(t0);
+        __syncthreads();
+        if (t0 + kWR < n) fetch(t0 + kWR);
+        mf_f4 s = {};
+#pragma unroll
+        for (int kk = 0; kk < 9; ++kk) {
+            const int d0 = kk < 8 ? wf * 128 + kk * 16 : 512 + wf * 16;
+            mf_h4 bv;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) bv[i] = tile[l16 * kWDS + d0 + 4 * gg + i];
+            s = __builtin_amdgcn_mfma_f32_16x16x16f16(qa[kk], bv, s, 0, 0, 0);
+            if (split) s = __builtin_amdgcn_mfma_f32_16x16x16f16(qb[kk], bv, s, 0, 0, 0);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sp[wf][(4 * gg + i) * kWR + l16] = s[i];
+        __syncthreads();
+        {
+            const int h = lt >> 4, r = lt & 15;
+            float v = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) v += sp[w][lt];
+            v = r < nr ? v * scale : -INFINITY;
+            float mx = v;
+            mx = fmaxf(mx, maya_lane_xor<8>(mx));
+            mx = fmaxf(mx, maya_lane_xor<4>(mx));
+            mx = fmaxf(mx, maya_lane_xor<2>(mx));
+            mx = fmaxf(mx, maya_lane_xor<1>(mx));
+            const float m_old = m_run[h], m_new = fmaxf(m_old, mx);
+            const float p = r < nr ? expf(v - m_new) : 0.0f;
+            float sum = p;
+            sum += maya_lane_xor<8>(sum);
+            sum += maya_lane_xor<4>(sum);
+            sum += maya_lane_xor<2>(sum);
+            sum += maya_lane_xor<1>(sum);
+            pr[h * PS + r] = p;
+            if (r == 0) {
+                const float ts = expf(m_old - m_new);
+                tsc[h] = ts;
+                den[h] = den[h] * ts + sum;
+                m_run[h] = m_new;
+            }
+        }
+        __syncthreads();
+        mf_h4 pa, pb;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float pv = pr[l16 * PS + 4 * gg + i];
+            const _Float16 h = (_Float16) pv;
+            pa[i] = h;
+            pb[i] = (_Float16) (pv - (float) h);
+        }
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int db = wf * 128 + nt * 16;
+            mf_h4 bv;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) bv[i] = tile[(4 * gg + i) * kWDS + db + l16];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[nt][i] *= tsc[4 * gg + i];
+            acc[nt] = __builtin_amdgcn_mfma_f32_16x16x16f16(pa, bv, acc[nt], 0, 0, 0);
+            if (split) acc[nt] = __builtin_amdgcn_mfma_f32_16x16x16f16(pb, bv, acc[nt], 0, 0, 0);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int h = 4 * gg + i;
+            const float mr = m_run[h], M = sinks ? fmaxf(mr, sinks[hb + h]) : mr, f = expf(mr - M);
+            const float dn = den[h] * f + (sinks ? expf(sinks[hb + h] - M) : 0.0f);
+            out[((size_t) t * H + hb + h) * 512 + wf * 128 + nt * 16 + l16] =
+                dn > 0.0f ? acc[nt][i] * f / dn : 0.0f;
         }
 #else
     (void) q, (void) H, (void) cache_v, (void) ring, (void) keys, (void) ldk, (void) nk, (void) scale, (void) sinks;
@@ -7811,9 +7985,15 @@ bool attn_wmma_on() {
     int v = known[dev].load(std::memory_order_relaxed);
     if (v == 0) {
         cudaDeviceProp p{};
-        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess;
-        v = ok && (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 ||
-                   (env == 1 && std::strncmp(p.gcnArchName, "gfx12", 5) == 0)) ? 2 : 1;
+        bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess;
+#if defined(MAYA_HIP_WAVE64)
+        // wave64 CDNA (gfx90a and family): MFMA 16x16x16 f16 (the build's arch is the device's)
+        ok = ok && std::strncmp(p.gcnArchName, "gfx", 3) == 0;
+#else
+        ok = ok && (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 ||
+                    (env == 1 && std::strncmp(p.gcnArchName, "gfx12", 5) == 0));
+#endif
+        v = ok ? 2 : 1;
         known[dev].store(v, std::memory_order_relaxed);
     }
     return v == 2;
@@ -8275,6 +8455,11 @@ void ix_score(const float* q, const float* wt, int T, int heads, int dim, const 
 }
 bool ix_score_wmma(const float* q, const float* wt, int T, int heads, int dim, const float* pooled, const int* pos,
                    int kpool, int n_pool, float* score, size_t ld, cudaStream_t s, bool f16) {
+#if !defined(MAYA_RDNA_WMMA)
+    (void) q, (void) wt, (void) T, (void) heads, (void) dim, (void) pooled, (void) pos, (void) kpool, (void) n_pool;
+    (void) score, (void) ld, (void) s, (void) f16;
+    return false;   // (the indexer's scores stay ix_score's kernel on wave64 for now)
+#else
     // (HY4_IX_WMMA=0: ix_score's own kernel; the device as attention_wmma's)
     static const bool off = std::getenv("HY4_IX_WMMA") != nullptr && std::atoi(std::getenv("HY4_IX_WMMA")) == 0;
     if (off || T <= 0 || heads != 16 || dim != 128 || !attn_wmma_on()) return false;
@@ -8286,6 +8471,7 @@ bool ix_score_wmma(const float* q, const float* wt, int T, int heads, int dim, c
         ix_score_wmma_kernel<float><<<grid, 256, 0, s>>>(q, wt, T, pooled, pos, kpool, n_pool, score, ld);
     check("ix_score_wmma");
     return true;
+#endif
 }
 void ix_reduce(const float* S, size_t ldS, const float* wt, int T, int heads, const int* pos, int kpool, int g0, int n,
                float* score, size_t ld, cudaStream_t s) {

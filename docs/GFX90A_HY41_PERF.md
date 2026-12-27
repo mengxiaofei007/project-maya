@@ -1,0 +1,124 @@
+# Hy4.1-Flash Maya-S on gfx90a (MI210): MFMA prompt experts, MFMA attention and wave64 reductions
+
+Branch: `gfx90a-hy41-perf` (from `v1.2.43` / `main` of the fork).
+
+This branch adds wave64 CDNA2 (gfx90a, MI210) matrix-core paths for the Hy4 engine and the shared IQ expert
+kernels, and replaces the gfx906-only DPP/swizzle reductions with the same path on every wave64 HIP build.  It is
+targeted at `Hy4.1-Flash-Maya-S` (42 layers, 512 experts, 16 a token, IQ2_S/IQ2_XXS experts, 61.1 GB of VRAM over
+one MI210) but the IQ changes are shared with DeepSeek Maya-S/XS.
+
+## Measured on the machine
+
+`Instinct MI210` (104 CUs, 64 GB HBM2e, gfx90a, ROCm clang 24), AMD EPYC 7452 32-Core, 126 GB RAM.
+`Hy4.1-Flash-Maya-S`: IQ2_S trunk + shared n-gram Engram + BF16 scales + DFly2.1 drafter, 262144 context, KV q8,
+prompt chunk 4096, 20992 VRAM expert slots (all 42 x 512 experts resident), `--dfly2`.
+Standard `maya.py --bench` (3 x 256 token greedy decode + 3 x 2K and 3 x 8K prompt reads), two runs each:
+
+| | v1.2.43 baseline | this branch | speed-up |
+|---|---:|---:|---:|
+| decode (tokens/s, median of 3 x 256) | 78.6 / 81.6 | 85.6 / 85.1 | ~+6% |
+| prompt 2K (tokens/s) | 429 / 430 | 1243 / 1312 | 2.9x - 3.1x |
+| prompt 8K (tokens/s) | 567 / 568 | 1479 / 1483 | 2.6x |
+| bench wall time | 101 s / 101 s | 57 s / 57 s | 1.8x |
+| load + warm-up | 24 + 5 s | 20 + 2 s | |
+
+The prompt gain is almost entirely the MFMA routed-expert tiles; the decode gain is the wave64 DPP/swizzle
+reductions (draft acceptance was 55% in the baseline runs and 57% here, so the decode difference is small and
+partly draft noise).
+
+Long context (17,545-token prompt, same request on both binaries, greedy):
+
+| | prompt read | speed |
+|---|---:|---:|
+| baseline | 35.46 s | 494.8 tok/s |
+| this branch, `HY4_ATTN_WMMA=0` (experts + reductions only) | 15.21 s | 1153.7 tok/s |
+| this branch, default (MFMA attention on) | 12.61 s | 1391.8 tok/s |
+
+Past `HY4_DENSE_MAX` (8192 on AMD) the indexed layers pick keys instead of running the dense span; that path now
+uses the wave64 MFMA twin of `attn_wmma_kernel`, 1.21x over the scalar pick attention on a 17.5K prompt.  The
+12K-token needle test (`The secret code is ZEBRA-4821.` at the start, question at the end) still answers
+`ZEBRA-4821` with the MFMA pick attention.
+
+## What changed
+
+### 1. MFMA prompt expert tiles (`src/ds4/ds4_iq.cu`)
+
+`set_tc_kernel` previously only existed for CUDA tensor cores and RDNA 3/4 rocWMMA; on gfx90a `MAYA_HAS_WMMA` is
+0 and `tc_ok()` returned false, so every prompt expert ran the scalar `set_kernel` (the largest part of the prompt
+profile: 54 s of 85 s on the baseline, gate/up 35 s + down 19 s).
+
+On `MAYA_HIP_WAVE64` the kernel now has an MFMA 16x16x16 f16 path:
+
+- 256 threads are 4 wavefronts of 64 lanes; each wavefront computes 2 row groups of 16 x 2 column tiles of 16 (the
+  same 64 x 64 tile as the rocWMMA path).  A wavefront's lane `l = 16 * l16 + g` holds rows `4g .. 4g+3` of a
+  16 x 16 tile at column `l16` (MFMA A/B/D layouts).
+- The weight and activation tiles are staged in shared memory as F16 exactly as the rocWMMA path; MFMA A/B are
+  read from the tiles, the F32 accumulator is written straight to the output (no epilogue staging tile).
+- `tc_ok()` accepts wave64 CDNA; `DS4_IQ_MFMA=0` turns the MFMA path off (falls back to the scalar tiles).
+- `DS4_IQ_TC_RM=2/4` still works but measured slower on MI210 (register/occupancy pressure): 2K 1146 / 967 vs
+  1306 tok/s, 8K 1339 / 1050 vs 1483; the default RM=1 stays.
+
+After this change the profiled prompt experts drop from 54.3 s to 11.1 s (gate/up 7.3 s + down 3.7 s), ~29 TFLOP/s
+effective on MI210.
+
+### 2. Wave64 DPP/swizzle reductions (`include/maya/kernels/lane_xor.hpp`, `src/ds4/ds4_iq.cu`)
+
+- `maya_lane_xor<M>` now uses DPP `quad_perm` for xor 1/2 and `ds_swizzle` `0x101f/0x201f/0x401f` for xor 4/8/16
+  within each 32-lane half-wavefront on wave64 CDNA, instead of the `ds_bpermute` LDS round trip that HIP lowers
+  `__shfl_xor_sync` to.  `MAYA_XOR_BPERMUTE=1` keeps the shuffle.
+- The `__gfx906__` gates around `hip_xor*`, `warp_sum`, `lanes_sum` and `light_q8_kernel` in `ds4_iq.cu` now apply
+  to every `MAYA_HIP_WAVE64` build.  These are used by the decode GEMVs and the light experts.
+
+### 3. MFMA attention kernel (`src/hy4/hy4_kernels.cu`)
+
+`attn_wmma_kernel<Q8, G>` now has a `MAYA_HIP_WAVE64` MFMA twin of the rocWMMA body:
+
+- 256 threads per group of 16 heads = 4 wavefronts; a wavefront covers 128 latent dims (8 k-steps) plus one
+  16-dim rotated slice (`512 + 16*w`) for the scores, and 128 output dims (8 tiles of 16) for the weighted sums.
+- Queries and probabilities are split into F16 high/low parts as the RDNA path (`split`), the key/value tile
+  staging, Q8 dequantization, online softmax, `sinks` and window/keys modes are the same.  Softmax reductions use
+  `maya_lane_xor<8/4/2/1>` inside each 16-lane group.
+- `attn_wmma_on()` accepts wave64 CDNA (`HY4_ATTN_WMMA=0` disables); `attention_wmma_window` remains opt-in
+  (`HY4_ATTN_WIN_WMMA=1`) because on MI210 the dense `attn_prompt` hipBLASLt path is as fast or faster for the
+  sliding window (measured 1283-1327 / 1426-1488 tok/s with it on vs 1306 / 1483 with it off).
+- `ix_score_wmma` is gated to `MAYA_RDNA_WMMA` so the indexer keeps its scalar `ix_score` kernel on wave64 (the
+  indexer is ~0.6 s of the prompt profile; porting it is left for later).
+
+## Negative results (tested, not enabled)
+
+- `HY4_WC_LT=1` (cached rows through hipBLASLt): no change (1317 / 1484 vs 1311 / 1483).
+- `HY4_ATTN_SUB=0` (no sub-chunking / weight cache): no change.
+- `HY4_LT=0` (hipBLAS instead of hipBLASLt for prompt GEMMs): slower, 1196 / 1399 vs 1306 / 1483.
+- `HY4_IX_GEMM=16` + `HY4_IX_GEMM_FROM=0`: slower, 1279 / 1435.
+- `HY4_ATTN_WIN_F16=1` (no high/low split): slower, 1313 / 1440.
+- `HY4_ATTN_WMMA_G=4`: same, 1327 / 1488.
+- `HY4_FAT_ROWS=256/512/1024` (fat experts through hipBLAS, and through `lt::gemm`): slower, 1155-1220 / 1293-1431.
+- `DS4_IQ_TC_RM=2/4`: slower, see above.
+
+## Correctness notes
+
+The MFMA paths accumulate in F32 from F16 operands, like the CUDA tensor-core and RDNA WMMA paths already in
+upstream; the scalar paths use F32 operands.  Greedy text can therefore differ from the baseline in later tokens
+(last-bit rounding, not a behavioural change); the same caveat applies to the existing NVIDIA/RDNA paths.  Set
+`DS4_IQ_MFMA=0` and `HY4_ATTN_WMMA=0` to reproduce the scalar results bit-for-bit.
+
+## Build
+
+```sh
+cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DMAYA_ENABLE_HIP=ON -DMAYA_ENABLE_CUDA=OFF -DMAYA_PREFILL_MMQ=ON -DMAYA_NATIVE_EXPERTS=ON \
+  -DMAYA_BUILD_TESTS=OFF -DCMAKE_HIP_ARCHITECTURES=gfx90a -DQ4_HIP_ARCHITECTURES=gfx90a \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DMAYA_GGML_DIR=/path/to/llama.cpp
+cmake --build build-hip --target maya-hy4 -j 16
+```
+
+Note: `maya.py --bench` runs `ROOT/build-hip/maya-hy4` (where `ROOT` is the directory of the `maya.py` in use),
+not `cfg["exe"]`; run the repo's `maya.py` from a writable copy, or point `/opt/project-maya/build-hip/maya-hy4`
+at the new binary for the standard benchmark.
+
+## Files changed
+
+- `include/maya/kernels/lane_xor.hpp`
+- `src/ds4/ds4_iq.cu`
+- `src/hy4/hy4_kernels.cu`
