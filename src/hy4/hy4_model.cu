@@ -7428,11 +7428,13 @@ struct Model::Impl {
                 if (!mm(gp, *o.m, x, ldx, T, o.y, o.ldy, o.alpha, pre && o.m->k == k, false, o.out_f16)) {
                     gp.x16_multi = false;
                     gp.x16_made = nullptr;
+                    gp.x16_ptr = nullptr;
                     gp.x16_mode = 0;
                     return false;
                 }
             gp.x16_multi = false;
             gp.x16_made = nullptr;
+            gp.x16_ptr = nullptr;
             gp.x16_mode = 0;
             return true;
         }
@@ -8100,8 +8102,13 @@ struct Model::Impl {
                 const bool reuse_bf16 =
                     (gp.x16_mode == 2 && gp.x16_made == x && gp.x16_ld == ldx && gp.x16_T == T && gp.x16_k == M.k);
                 if (!reuse_bf16) k::to_bf16(x, ldx, T, M.k, gp.xh16, (size_t) M.k, gp.s);
-                gp.x16_made = nullptr;
-                gp.x16_mode = 0;
+                // CDNA: the BF16 rows go to gp.xh16[0,T*E), disjoint from a dedicated cur16 at T*E; keep an
+                // existing mode-1 F16 cache (gp.x16_ptr) alive for the following FFN group.
+                if (!(gp.x16_mode == 1 && gp.x16_ptr != nullptr && gp.x16_made == x && gp.x16_ld == ldx &&
+                      gp.x16_T == T && gp.x16_k == M.k && (size_t) M.k <= (size_t) gp.x16_ld)) {
+                    gp.x16_made = nullptr;
+                    gp.x16_mode = 0;
+                }
                 if (cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &alpha, M.w, CUDA_R_16BF,
                                  (int) (M.ld / 2), gp.xh16, CUDA_R_16BF, M.k, &beta, y, CUDA_R_32F, (int) ldy,
                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS)
@@ -8332,11 +8339,13 @@ struct Model::Impl {
               gp.x16_k == M.k)) {
             k::to_f16(x, ldx, T, M.k, gp.xh16, (size_t) ldx16, gp.s);
             gp.x16_made = gp.x16_multi ? x : nullptr;
+            gp.x16_ptr = nullptr;
             gp.x16_mode = gp.x16_multi ? 1 : 0;
             gp.x16_ld = ldx;
             gp.x16_T = T;
             gp.x16_k = M.k;
         }
+        const uint16_t* x16 = gp.x16_ptr != nullptr ? gp.x16_ptr : gp.xh16;
         if (!gp.blas && gp.rdna_f16_wcache) {
             auto wit = gp.rdna_f16_wcache->find(M.w);
             if (wit != gp.rdna_f16_wcache->end() && wit->second.w16 != nullptr) {
@@ -8356,7 +8365,7 @@ struct Model::Impl {
             }
             // (HY4_WC_LT=1: the cached rows through hipBLASLt as the band's are)
             static const bool wc_lt = std::getenv("HY4_WC_LT") && std::atoi(std::getenv("HY4_WC_LT")) != 0;
-            if (wc_lt && lt_on && alpha == 1.0f && lt::gemm(gp.s, wc, M.n, M.k, gp.xh16, M.k, T, y, (int) ldy)) return true;
+            if (wc_lt && lt_on && alpha == 1.0f && lt::gemm(gp.s, wc, M.n, M.k, x16, M.k, T, y, (int) ldy)) return true;
 #if !defined(MAYA_USE_HIP)
             if (gemm_mode >= 1 && gp.cc >= 80 && T >= 64 && (M.n & 1) == 0 && (ldy & 1) == 0 &&
                 (size_t) T * (size_t) M.n <= gp.wband_n) {
@@ -8369,7 +8378,7 @@ struct Model::Impl {
                 }
             }
 #endif
-            return cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &alpha, wc, CUDA_R_16F, M.k, gp.xh16,
+            return cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &alpha, wc, CUDA_R_16F, M.k, x16,
                                 CUDA_R_16F, M.k, &beta, y, CUDA_R_32F, (int) ldy, CUBLAS_COMPUTE_32F,
                                 CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
         }
@@ -8410,8 +8419,8 @@ struct Model::Impl {
                 }
             }
 #endif
-            if (lt_on && alpha == 1.0f && lt::gemm(gp.s, gp.wband, nb, M.k, gp.xh16, M.k, T, y + r0, (int) ldy)) continue;
-            if (cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, nb, T, M.k, &alpha, gp.wband, CUDA_R_16F, M.k, gp.xh16,
+            if (lt_on && alpha == 1.0f && lt::gemm(gp.s, gp.wband, nb, M.k, x16, M.k, T, y + r0, (int) ldy)) continue;
+            if (cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, nb, T, M.k, &alpha, gp.wband, CUDA_R_16F, M.k, x16,
                              CUDA_R_16F, M.k, &beta, y + r0, CUDA_R_32F, (int) ldy, CUBLAS_COMPUTE_32F,
                              CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
                 return false;
@@ -17301,14 +17310,21 @@ struct Model::Impl {
                                     (E & 3) == 0 && E <= 4096;
             const bool emit_f16 =
 #if defined(MAYA_USE_HIP)
-                fuse_hc_pf && !gp.blas && k::rdna_wmma_gpu() && gp.xh16 != nullptr;
+                fuse_hc_pf && gp.xh16 != nullptr &&
+                ((!gp.blas && k::rdna_wmma_gpu()) ||
+                 (gp.blas && !(std::getenv("HY4_CDNA_EMIT_F16") && std::atoi(std::getenv("HY4_CDNA_EMIT_F16")) == 0)));
 #else
                 false;
 #endif
-            const int ldc16 = (emit_f16 && E >= 512 && (E & 511) == 0 && (size_t) T * (size_t) (E + 64) <= gp.xh16_n)
-                                  ? (E + 64)
-                                  : E;
-            uint16_t* cur16 = (emit_f16 && (size_t) T * (size_t) ldc16 <= gp.xh16_n) ? gp.xh16 : nullptr;
+            const bool cdna16 = emit_f16 && gp.blas;
+            const bool pad16 = emit_f16 && !gp.blas && E >= 512 && (E & 511) == 0 &&
+                               (size_t) T * (size_t) (E + 64) <= gp.xh16_n;
+            const int ldc16 = pad16 ? (E + 64) : E;   // CDNA BLAS reads ld = M.k = E
+            const bool fits16 = cdna16 ? ((size_t) T * (size_t) ldc16 * 2 <= gp.xh16_n)
+                                       : ((size_t) T * (size_t) ldc16 <= gp.xh16_n);
+            uint16_t* cur16 = (emit_f16 && fits16)
+                                  ? (cdna16 ? (gp.xh16 + (size_t) T * (size_t) ldc16) : gp.xh16)
+                                  : nullptr;
             if (!attention(l, gp, T, p0, err, -1, 0, fuse_hc_pf ? nullptr : l.hcf_fn, hc_pre_done, fuse_hc_pf)) {
                 hs_stop(false);
                 return false;
@@ -17317,7 +17333,8 @@ struct Model::Impl {
             bool ffn_pre_done = false;
             if (fuse_hc_pf) {
                 const bool skip_xf32 =
-                    cur16 != nullptr && T >= 64 && !dump && !inject && !l.wrapped() && !l.partial() && !l.dense &&
+                    !gp.blas && cur16 != nullptr && T >= 64 && !dump && !inject && !l.wrapped() && !l.partial() &&
+                    !l.dense &&
                     !hs_on && !l.hs_peer && l.router.type == kBF16 &&
                     l.rdown.type != kF32 && l.rdown.type != kBF16 && l.rdown.type != kF16 &&
                     l.sh_gate.type != kF32 && l.sh_gate.type != kBF16 && l.sh_gate.type != kF16 &&
@@ -17328,7 +17345,7 @@ struct Model::Impl {
                                                      l.ffn_norm, g.eps, hc_el(), gp.s, nullptr, cur16, ldc16);
                 if (ffn_pre_done && cur16 != nullptr) {
                     gp.x16_made = gp.xf;
-                    gp.x16_ptr = nullptr;
+                    gp.x16_ptr = cdna16 ? cur16 : nullptr;
                     gp.x16_mode = 1;
                     gp.x16_ld = (size_t) E;
                     gp.x16_T = T;
@@ -17360,6 +17377,7 @@ struct Model::Impl {
                 const float* y_add = l.dense ? nullptr : gp.cur;
                 const bool skip_xa32 =
                     cur16 != nullptr && T >= 64 && !dump && !inject && !nl.wrapped() && !nl.ix &&
+                    nl.q_a.k == E && nl.kv_a.k == E && nl.gate.k == E &&
                     nl.q_a.type != kF32 && nl.q_a.type != kBF16 && nl.q_a.type != kF16 &&
                     nl.kv_a.type != kF32 && nl.kv_a.type != kBF16 && nl.kv_a.type != kF16 &&
                     nl.gate.type != kF32 && nl.gate.type != kBF16 && nl.gate.type != kF16;
@@ -17369,7 +17387,7 @@ struct Model::Impl {
                                                     nl.attn_norm, g.eps, hc_el(), gp.s, y_add, cur16, ldc16);
                 if (hc_pre_done && cur16 != nullptr) {
                     gp.x16_made = gp.xa;
-                    gp.x16_ptr = nullptr;
+                    gp.x16_ptr = cdna16 ? cur16 : nullptr;
                     gp.x16_mode = 1;
                     gp.x16_ld = (size_t) E;
                     gp.x16_T = T;
