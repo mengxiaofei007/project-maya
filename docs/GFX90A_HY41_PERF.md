@@ -210,6 +210,19 @@ Changes kept (`src/ds4/ds4_iq.cu`, `src/hy4/hy4_model.cu`):
 - `--draft 7 --draft-floor 0.30`: 80.5 tok/s decode (too many low-confidence drafts).
 - `HY4_DFLY_BF16=1`: within noise (93.0 vs 88.8 median on one run).
 
+### Round 4 follow-up experiments (all negative, no code kept)
+
+- DFly2 draft count at the tuned floor 0.70: `--draft 7` (89.3 median / 92.0 aggregate), `--draft 6 --draft-floor 0.65`
+  (86.8 / 92.5), `--draft 3` (101.2 / 96.1) all lose to the default 5 drafts (100.8-104.4 / 96.4-99.2).
+- Global `__ldg` sign-mask LUT (`g_sign_half[256]`, 4 KB device array, no LDS/bank-conflict cost): prompt drops to
+  1263-1288 / 1421-1447 tok/s (vs 1373 / 1524) — the extra read-only global load adds latency/bandwidth pressure
+  that outweighs the ~20 saved VALU ops per 8 values.
+- More accurate hipBLASLt calibration (5 timing iterations instead of 2, fresh picks store): 49 shared shapes all
+  selected the **same 49 algorithm indices** as the existing `lt-picks.txt`; the 2K difference (1400 vs 1373) is
+  run-to-run variance.  Reverted.
+- Sanity run of the committed round-3 binary after reverting all round-4 experiments: 105.2 / 1357 / 1526 tok/s,
+  70% draft acceptance.
+
 ### Correctness and service
 
 12K-token needle test (`The registration number is ZEBRA-4821.` at the start, ~14K tokens of filler, question at
