@@ -1170,7 +1170,11 @@ __global__ void __launch_bounds__(512) hc_fin_kernel(const float* __restrict__ x
 // (the same products); the un-normed values to cur, each warp's sum to wsum.  Pass b: the 16 sums warp_sum'd as
 // block_sum's second step (lane l the l-th warp's, 0 past them), then the row normed and rounded to int8 as hc_fin's
 // end.  The same products and sums in the same order: the same bits.
+#if defined(MAYA_HIP_WAVE64)
+constexpr int kFinSplitW = 1;   // CDNA2: 16 blocks/row fills CUs at decode's small T (bit-identical per-warp sums)
+#else
 constexpr int kFinSplitW = 4;   // (warps a block of pass a)
+#endif
 __global__ void __launch_bounds__(128) hc_fin_a_kernel(const float* __restrict__ x, int hc, int E,
                                                        const float* __restrict__ part, const float* __restrict__ scale,
                                                        const float* __restrict__ base, float eps, float hc_eps,
@@ -2651,24 +2655,52 @@ __global__ void __launch_bounds__(32 * HB) attn_kernel(const float* __restrict__
         }
         __syncthreads();
         if (h >= H) continue;
+        constexpr bool fast_sm =
+#if defined(MAYA_HIP_WAVE64)
+            true;
+#else
+            false;
+#endif
         for (int j = 0; j < nt; ++j) {
             float s = 0.0f;
+            float vv[18];
 #pragma unroll
             for (int i = 0; i < 9; ++i) {
                 const float2 kv = __half22float2(tile[j][lane + 32 * i]);
+                vv[2 * i] = kv.x;
+                vv[2 * i + 1] = kv.y;
                 s = fmaf(qr[2 * i], kv.x, fmaf(qr[2 * i + 1], kv.y, s));
             }
             s = warp_sum(s) * scale;
-            const float mn = fmaxf(m, s);
-            const float corr = expf(m - mn), pj = expf(s - mn);
-            l = l * corr + pj;
+            if (fast_sm && s > m) {
+                // Common case: one expf instead of two, and acc * 1 == acc (bit-exact).
+                const float corr = expf(m - s);
+                l = l * corr + 1.0f;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const float2 v = __half22float2(tile[j][lane + 32 * i]);
-                acc[2 * i] = fmaf(pj, v.x, acc[2 * i] * corr);
-                acc[2 * i + 1] = fmaf(pj, v.y, acc[2 * i + 1] * corr);
+                for (int i = 0; i < 8; ++i) {
+                    acc[2 * i] = fmaf(1.0f, vv[2 * i], acc[2 * i] * corr);
+                    acc[2 * i + 1] = fmaf(1.0f, vv[2 * i + 1], acc[2 * i + 1] * corr);
+                }
+                m = s;
+            } else if (fast_sm) {
+                const float pj = expf(s - m);
+                l += pj;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc[2 * i] = fmaf(pj, vv[2 * i], acc[2 * i]);
+                    acc[2 * i + 1] = fmaf(pj, vv[2 * i + 1], acc[2 * i + 1]);
+                }
+            } else {
+                const float mn = fmaxf(m, s);
+                const float corr = expf(m - mn), pj = expf(s - mn);
+                l = l * corr + pj;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc[2 * i] = fmaf(pj, vv[2 * i], acc[2 * i] * corr);
+                    acc[2 * i + 1] = fmaf(pj, vv[2 * i + 1], acc[2 * i + 1] * corr);
+                }
+                m = mn;
             }
-            m = mn;
         }
     }
     if (h >= H) return;
