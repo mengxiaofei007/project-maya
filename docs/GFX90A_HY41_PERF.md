@@ -115,7 +115,8 @@ Diagnostics from this round (useful for the next person):
   time**, the rest is MFMA/LDS/barriers (~60% of MI210 FP16 peak on the real rows).
 - Tested and reverted: decoding 16 values/thread (`2 threads/row`, fewer header loads) was slower (7.39 s vs 7.09 s
   gate/up) because each warp then touches 32 rows instead of 16 and loses global-load coalescing.  Header sharing
-  via `__shfl_sync` was written but not benchmarked before handover.
+  via `__shfl_sync` was written but not benchmarked and reverted to keep only tested changes; it is a candidate for
+  the next round.
 - `kLdT=44` (88 B LDS row stride, bank-conflict free) gave no measurable prompt gain and slightly hurt down; reverted
   to 40.
 - Decode env knobs `MAYA_IQ_MV_REG=0` (91.1), `MAYA_IQ_Q8_WIDE=0` (89.5), `MAYA_IQ_Q8_LPR16=0` (91.4),
