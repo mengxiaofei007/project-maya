@@ -10134,7 +10134,9 @@ struct Model::Impl {
         cudaStream_t s = gp.s;
         bool ok = true;
         const bool f8 = q8f(T);
+        part0(gp);
         if (!lat_made && (T == 1 || !f8)) k::q8_rows(gp.lat, lat, T, lat, gp.xq, gp.xd, s);
+        part(gp, "experts: token q8 lat", T);
         iq::Args a;
         a.tr[0] = l.tr[0];
         a.tr[1] = l.tr[1];
@@ -10174,16 +10176,20 @@ struct Model::Impl {
             groups = std::min(nu * T, g.n_expert + (capped ? nu * T / 9 : 0));
             ne_max = capped ? 8 : T;
         }
+        part(gp, "experts: token plan/group", T);
         ok = ok && iq::gate_up(a, groups, ne_max, s);
+        part(gp, "experts: token gate / up", T);
         // Lightly prefetch l.rup at T>=6 (pf_blocks/4) to warm L2 without starving down_q40_shortk_kernel.
         if (gp.s5 != nullptr && l.tpm >= 0 && T >= 6 && (pf_bits & 2) != 0)
             pf_queue(gp, {&l.rup}, nullptr, {}, std::max(1, gp.pf_blocks / 4));
         // h's rows: every entry's (the plan form: nu of them; the grouped form: t 16 + j)
         const int rows = T == 1 ? nu : 16 * T;
         k::q8_rows(gp.eh, ffe, rows, ffe, gp.ehq, gp.ehd, s);
+        part(gp, "experts: token h q8", T);
         a.hq = gp.ehq;
         a.hd = gp.ehd;
         ok = ok && iq::down(a, groups, ne_max, s);
+        part(gp, "experts: token down", T);
         // (the next layer's attention matrices read ahead from here - behind the experts' last kernel, the memory's last
         //  busy one of the layer - not from behind the FFN's partial some 20 us later: the job is 22 MB on most layers,
         //  about 55 us of reading, where the sum's round trip and the mix leave some 43 before the first of them is
@@ -10197,6 +10203,7 @@ struct Model::Impl {
             }
         }
         const bool pre = k::moe_sum(gp.part, T, nu, lat, gp.rw, out, s, q8o(f8 && out_pre != nullptr, gp.xq, gp.xd));
+        part(gp, "experts: token sum", T);
         if (out_pre != nullptr) *out_pre = pre;
         return ok;
     }
