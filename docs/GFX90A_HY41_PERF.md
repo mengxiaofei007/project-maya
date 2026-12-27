@@ -259,6 +259,36 @@ Final env-knob sweep on the committed round-5 binary (all neutral or worse than 
 - Sanity run of the committed round-5 binary after reverting: 103.4 / 1385 / 1532 tok/s, 70% draft acceptance;
   `/opt/project-maya` untouched, `project-maya.service` restored (8082 returns 200).
 
+### Round 7: expert-guided bottleneck audit and two prompt wins (`325da3e7`, `72aebca2`)
+
+An independent expert subagent audited `prof-ktrace2` + PMC counters: prompt is ~99% GPU busy
+(`set_tc` 38%, hipBLASLt 34%, softmax 5.3%, HC 4%, f16 conversion 4.3%) and decode is ~95% GPU busy
+(dense GEMV 39.6%, token experts 24.7%, small kernels 18%, HC 8.1%, `attn_kernel` 6.9%) — neither is launch-bound.
+Two of its proposals were implemented and kept:
+
+1. **Single-pass register-cached prompt softmax** (`src/hy4/hy4_kernels.cu`, `attn_softmax_reg_kernel`, default on
+   `MAYA_HIP_WAVE64` for `nkr <= 8192`, `HY4_SOFTMAX_BLK_REG=0` disables): the original `attn_softmax_kernel`
+   read `S` three times and called `expf` twice per element; the new kernel loads `S` once into 32 registers, reduces
+   max/sum, computes `expf` once, and writes `P` once. 8K prompt 1532 -> 1561–1572 tok/s (~+2.3%).
+2. **Strided-batched head GEMMs** (`src/ds4/ds4_lt.{hpp,cu}` `lt::gemm_heads`, `src/hy4/hy4_model.cu` `mm_heads`,
+   default on `MAYA_HIP_WAVE64`, `HY4_LT_BATCH_HEADS=0` disables): `mm_heads` previously issued H separate
+   hipBLASLt products (each ~1 block/CU). One strided-batched product over H heads (cached heuristic pick per shape)
+   removes ~33k launches and fills the CU grid. 2K 1385 -> 1422–1424, 8K 1565 -> 1592–1596 tok/s.
+
+Final three runs of the combined round-7 binary: decode median 103.2–103.5 tok/s (70% draft acceptance),
+2K 1419–1424 tok/s, 8K 1592–1596 tok/s, prompt wall time 20 s. 12K needle passed; `/opt/project-maya` untouched,
+`project-maya.service` restored (8082 returns 200).
+
+Round-7 proposals tested and rejected (do not repeat):
+
+- Down-only `DS4_IQ_TC_RM_DN=2`: 1319–1320 / 1513 (2K −5%, LDS/VGPR occupancy loss).
+- Split gate/up into two RM=2 passes with F16 gate intermediate (`MAYA_IQ_SPLIT_GU_RM2=1`, new EPI 4/5):
+  1197–1219 / 1424–1433 (two-pass overhead + RM=2 tiles); reverted.
+- Reverting the F16 grid table to LDS (expert #3) contradicts our round-3 A/B: shared-LUT `r3-fast-iq2xxs`
+  1332 / 1484 vs global `__ldg` `r3-globalt-nolb4` 1440–1451 / 1496–1504, so it was not attempted.
+- Multi-token HC `fn` reuse (expert #5): already implemented upstream as `hc_post_pre_prompt_bf16_fn16_*tok*`;
+  the F32 fallback used here has `MAX_Q=3` (~60 VGPR) and `fn` (393 KB) fits L2, so expected gain is small.
+
 ### Correctness and service
 
 12K-token needle test (`The registration number is ZEBRA-4821.` at the start, ~14K tokens of filler, question at
