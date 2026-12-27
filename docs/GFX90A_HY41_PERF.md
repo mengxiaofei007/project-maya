@@ -345,6 +345,35 @@ Honest result (3 runs): decode 101.5–103.0 tok/s (71% acceptance), 2K 1424–1
 (~+0.8% vs 1598, best 1611); `to_f16_vec4_kernel` drops modestly while `hc_post_pre_prompt_kernel` grows by the
 extra F16 store. 12K needle PASS. `project-maya.service` intentionally left stopped per user request.
 
+### Round 10: independent decision audit + stall-counter diagnosis
+
+An independent auditor reviewed all rounds 1-9 (including reconstructed decode aggregates) and identified several
+documentation/evidence corrections plus two env-only proposals worth re-testing on the current binary:
+
+- **Decode metric**: the 3 answers in `maya.py --bench` are typically (~103, ~83, ~129); single-run medians are noisy.
+  Aggregate `768 / sum(256/t_i)` over >=3 runs is the reliable metric. Several "neutral" verdicts were based on medians.
+- **Re-tested after F16-grid / gemm_heads** (3 runs each, all clear regressions, correctly rejected):
+  `DS4_IQ_TC_RM=2`: 2K 1259–1266 / 8K 1512–1517 (vs 1424–1428 / 1592–1611, −11% / −5%);
+  `HY4_ATTN_WIN_WMMA=1`: 2K 1386–1389 / 8K 1517–1521 (−3% / −5%).
+- **Stall-counter diagnosis of `set_tc_kernel<16,true>`** (`bench/prof-stalls/`, 4 PMC passes):
+  `SQ_WAVE_CYCLES` 1.409e12, `SQ_WAIT_ANY` 9.866e11 (**70% of wave cycles waiting on dependencies**),
+  `SQ_WAIT_INST_ANY` 1.639e11 (11.6%), `SQ_INST_CYCLES_VMEM_RD` 1.014e10 (0.72%),
+  `SQ_INST_CYCLES_SMEM` 3.876e9 (0.27%), `SQ_ACTIVE_INST_VALU` 1.520e11 (10.8%),
+  `SQ_VALU_MFMA_BUSY_CYCLES` 0.365 × wave-cycles, VGPR 68, LDS 15,872 B, `MeanOccupancyPerActiveCU` 957,
+  `LdsBankConflict` 305.  This definitively explains why the 9.3% VALU cut from `hsign8` had no effect: the kernel
+  is dependency-stall bound, not VALU-issue bound.
+- **Double-buffered tile staging (NB=2)** was implemented to cut the two `__syncthreads()` per k-step to one and
+  overlap the next k-step's loads/dequant with the current MFMA. Guard: `kDb = 2` only for `RM==1 && fast_iq2`
+  (larger RM=4 tabs exceed gfx90a's 64 KB local limit). Result: 2K 1148–1151 / 8K 1351–1358 (−19% / −15%)
+  — halving occupancy (15.9 -> 31.8 KB LDS, 2 blocks/CU) costs far more than the extra overlap. Reverted.
+- **Corrections to earlier notes**: `kLdW=34` was compared to a later run, not a contemporaneous control (contemporaneous
+  1295/1450 vs 1290/1448 = neutral); `HY4_ATTN_HB=8` did not help prompt (1385/1546 is inside HB=16's spread);
+  `hsign8`'s decode dip was noise (`set_tc` is ~0.01 s in decode); the DFly2 floor 0.70 gain is ~+2–3% decode at fixed
+  binary (not +10% of the round-2→3 jump); P4's honest gain is ~+0.2–0.4% prompt (to_f16 −46 ms of 19.35 s).
+  `kFinSplitW=1` is not supported by the logs (neutral, like `MV_Q6K_MAX_BLOCKS=4`), but harmless.
+
+Final sanity run of the committed HEAD: 103.6 / 1425 / 1609 tok/s, 71% draft acceptance.
+
 ### Correctness and service
 
 12K-token needle test (`The registration number is ZEBRA-4821.` at the start, ~14K tokens of filler, question at
