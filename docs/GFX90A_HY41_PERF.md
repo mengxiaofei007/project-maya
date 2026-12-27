@@ -528,11 +528,10 @@ Changes kept:
 
 Rejected in round 13 (do not repeat):
 
-- **Expert IQ2_XXS/IQ3_XXS weight prefetch** (`Ahead` Raw for gate_up/down, `MAYA_IQ_EH_PF=1`): clean A/B
-  aggregate 112.44/112.04 with it off vs 111.5+/- with it on (no stable gain; one outlier 110.03); removed.
+- **Expert IQ2_XXS/IQ3_XXS weight prefetch** (`Ahead` Raw for gate_up/down, `MAYA_IQ_EH_PF=1`): measured
+  near the AUR package build load spike; revalidated and kept in round 14 (see below).
 - **Expert shared-activation staging** (`gate_up_shx_kernel` / `down_shx_kernel`, single and double-buffered,
-  `MAYA_IQ_EX_SHX=1`): clean A/B 112.43/112.29 (on) vs 112.68/112.27 (off) - neutral at ~+0.1%, extra barriers
-  offset reduced L1 traffic; removed.
+  `MAYA_IQ_EX_SHX=1`): measured under load drift and revalidated in round 14; kept (double-buffered, gated on EH).
 - **hipBLASLt re-tune with 64 candidates + 128 MB workspace**: 2K ~1510-1520, 8K ~1786-1792 seemed slightly
   better, but the changed prompt GEMM kernels altered the warm-up sample and dropped the benchmark's DFly2
   draft acceptance from 71% to 68% (decode measured ~102-104); reverted to old picks/64 MB/16 candidates.  Pack
@@ -541,6 +540,39 @@ Rejected in round 13 (do not repeat):
   gave no gain over 256 (only +-2% on small shapes); not integrated.
 - `attn_kernel` occupancy variants (kTile 16 / launch_bounds(512,2)): already rejected in round 12; current trace
   shows attention is near FP32 VALU peak (~0.43 s) and further gains need algorithm changes, not occupancy.
+
+### Round 14: revalidation of the round-13 reverted changes on a quiet machine
+
+The round-13 A/B runs overlapped an unrelated AUR package build (makechrootpkg/lilac2/zstd at 05:05-05:35),
+which saturated the host CPU; those verdicts were re-run on a quiet machine with load logging before/after each
+run and alternating arms.
+
+Re-measured conclusions:
+
+- **IQ2_XXS/IQ3_XXS expert weight prefetch** (`Ahead` raw words for IQ2/IQ3 in gate_up/down, `MAYA_IQ_EH_PF`,
+  default on for wave64; off with `=0`): 3 x 2 alternating clean runs gave decode aggregate mean 111.53 off
+  (111.17/111.22/112.19) vs **112.47 on** (112.28/112.65/112.47), ~+0.8%; kept.
+- **Expert shared-activation staging** (`gate_up_shx_kernel` / `down_shx_kernel`, double-buffered shared
+  activation per LPR sub-blocks, `MAYA_IQ_EX_SHX`, default on for wave64; off with `=0`): on top of EH, 3 x 2
+  alternating clean runs gave 112.08 off (112.23/112.40/111.61) vs **112.67 on** (112.87/112.55/112.60), ~+0.5%;
+  kept.  **Important limitation found while separating the variables**: with eagerly-prefetched weights
+  (`AH=true`) the shx kernels have 0 scratch; with `AH=false` (EH off) the compiler spills 68 B/thread to scratch
+  and the kernels are ~4x slower.  The dispatch therefore enables shx only when EH is on (`ex_shx() && eh_pf()`).
+  In the kernel trace (10906 launches each arm, fixed workload) expert kernel time is `gate_up` 1.441 s + `down`
+  0.759 s = 2.200 s off, vs `gate_up_shx` 1.455 s + `down_shx` 0.684 s = **2.139 s** on (-2.8%; down -9.9%).
+  Combined default (EH+EX) vs both off: 4 paired runs mean aggregate 112.28 -> 112.67 (~+0.35%); final default
+  runs: decode medians 115.6 / 114.4 / 115.3, aggregate 113.03 / 110.27 / 112.53 (the 110.27 run had one
+  low-sampling answer 135.1; 2K 1510-1513, 8K 1777-1784, 71% draft acceptance).
+- **hipBLASLt 64-candidate + 128 MB workspace retune** (clean re-run with `/tmp/lt-picks-64.txt`): prompt 2K
+  1508/1513 vs 1501/1503 and 8K 1803/1809 vs 1776/1776 (+0.7% / +1.6%), but the changed warm-up sample drops
+  the benchmark's draft acceptance 71% -> 68% and decode aggregate to 105.8/107.6 vs 111.9/112.0; reverted
+  (old 249-line pack picks, 64 MB workspace, 16 candidates kept).
+- **Q6_K standalone `R=2/4` and block-size 512/1024**: re-run confirms R=2/4 slower on every shape (e.g.
+  q_b 24.2 -> 28.4 -> 32.6 us; gate64 51.0 -> 54.4 -> 62.5 us) and NT=512/1024 within +-2% of 256; not
+  integrated.
+
+Defaults on wave64 are now EH=on and EX=on (gated by EH); `MAYA_IQ_EH_PF=0` / `MAYA_IQ_EX_SHX=0` restore the
+round-13 binary behavior.  12K needle PASS with identical answer.
 
 ### Correctness and service
 
