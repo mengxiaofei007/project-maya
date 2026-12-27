@@ -156,7 +156,72 @@ Note: `maya.py --bench` runs `ROOT/build-hip/maya-hy4` (where `ROOT` is the dire
 not `cfg["exe"]`; run the repo's `maya.py` from a writable copy, or point `/opt/project-maya/build-hip/maya-hy4`
 at the new binary for the standard benchmark.
 
+## Round 3: F16 grid dequantization, global grid LUT and tuned DFly2 confidence floor
+
+Branch `gfx90a-hy41-perf` (commits `69173bfa` carry-over of rounds 1-2, `793f9f26` round 3) in `source/project-maya`.
+Same `maya.py --bench` harness on the same MI210; three consecutive runs of the final binary:
+
+| | round 2 | round 3 | change |
+|---|---:|---:|---:|
+| decode (tokens/s, median of 3 x 256) | 90.6 | 100.8 / 104.4 / 104.4 | ~+10-14% |
+| decode aggregate (768 / total ms) | ~90 | 96.4 / 99.2 / 98.9 | ~+8-10% |
+| prompt 2K (tokens/s) | 1345 | 1373 / 1377 / 1368 | ~+2% |
+| prompt 8K (tokens/s) | 1490 | 1524 / 1522 / 1533 | ~+2.5% |
+| DFly2 draft acceptance | 57% | 70% | +13 pp |
+
+Changes kept (`src/ds4/ds4_iq.cu`, `src/hy4/hy4_model.cu`):
+
+- **F16-grid weight dequantization for IQ2_XXS and IQ3_XXS MFMA tiles** (`set_tc_kernel`, wave64 only): the existing
+  CUDA `kFastIq2` trick is ported to gfx90a. `iq2xxs_grid` (256 x 8 values) and `iq3xxs_grid` (256 x 4 values) are
+  converted once to F16 grid words in `__device__` arrays (`g_iq2xxs_half`, `g_iq3xxs_half`, initialized once via
+  `cudaMemcpyToSymbol` in `launch_set`) and read with `__ldg` instead of keeping a 4 KB `tab` in shared memory. Each
+  8-value dequantization is then four `__hmul2` + sign-bit XORs instead of 8 float grid loads, multiplies, sign
+  selects and float-to-half conversions. rocprofv3 counters show `SQ_INSTS_VALU` for `set_tc_kernel<16,true>` drops
+  208.8G -> 150.7G (-28%) and `FetchSize` ~5%; freeing the shared table drops LDS from 19,968 B to 15,620 B per
+  block (headroom for 4 blocks/CU; VGPR 68 still caps at 3 blocks/CU).
+- **DFly2 confidence floor 0.70 for fully GPU-resident CDNA2 builds** (`Model::draft_floor_default`, gated by
+  `MAYA_HIP_WAVE64` and `gpu_frac >= 0.9`, still overridable by `--draft-floor`): raises draft acceptance from 57%
+  to ~70% and cuts wasted verify rounds. A floor sweep (0.30 -> 0.90) peaked at 0.65-0.75; 0.30 was much slower
+  (80.5 tok/s), 0.90 slightly slower (96.9 tok/s).
+- **Decode GEMV occupancy 4 blocks/CU on wave64** (`MV_Q6K_MAX_BLOCKS` in `mv_rows_kernel`): neutral-to-slightly
+  positive (~98.9 aggregate vs 98.8 before, within noise).
+
+### Profiling notes (round 3)
+
+`rocprofv3 --kernel-trace` (low overhead, ~96.7 / 1327 / 1482 tok/s while traced) gives the real GPU kernel budget:
+
+- prompt (~24.1 s GPU): `set_tc_kernel` 8.74 s (36%), hipBLASLt GEMMs ~8.8 s, softmax kernels ~1.2 s,
+  `to_f16_vec4_kernel` 0.67 s, `hc_post_pre_prompt_kernel` 0.70 s.
+- decode (~8.2 s GPU for 3 x 256): dense GEMVs (`mv_rows_kernel` etc.) ~1.7 s, `attn_kernel<1,32>` ~0.52 s,
+  token experts ~0.85 s, `hc_fin_a` / `hc_post_norm_part` ~0.4 s, plus a long tail of ~200 small kernels.
+- `HY4_PROF=1 HY4_DFLY_GRAPH=0` (sync-inflated) and PMC countercollections were used to isolate the dequant
+  instruction cost and validate the VALU reduction.
+
+### Tested and rejected in round 3
+
+- Shared-memory sign-mask LUT (256 x 4 uint32) + `kLdW=34` LDS stride: cut VALU 150.7G -> 129.5G but raised LDS
+  19.2G -> 30.8G with bank conflicts and lost ~5% prompt (1259 / 1416 vs 1331 / 1480).
+- `kLdW=34` alone: slightly worse (1290 / 1448 vs 1331 / 1480).
+- `__launch_bounds__(kThreads, 4)` on `set_tc_kernel` (to force VGPR <= 64): slightly worse decode (93.2 / 96.2
+  aggregate vs 96.6 / 97.2 with the same global LUT).
+- Widening hipBLASLt candidate search (`kCandidates` 16 -> 64, `kCandidatesF16` 64 -> 128) with a fresh picks store:
+  slower 2K (1265 vs 1331) and longer startup calibration; reverted to 16 / 64.
+- `--chunk 2048` / `--chunk 1024` (vs auto 4096): 8K prompt drops to 1261 / 1018 tok/s.
+- `--draft 7 --draft-floor 0.30`: 80.5 tok/s decode (too many low-confidence drafts).
+- `HY4_DFLY_BF16=1`: within noise (93.0 vs 88.8 median on one run).
+
+### Correctness and service
+
+12K-token needle test (`The registration number is ZEBRA-4821.` at the start, ~14K tokens of filler, question at
+the end) retrieved `4821` / `ZEBRA-4821`). `/opt/project-maya/build-hip/maya-hy4` was never modified;
+`project-maya.service` was restored to the original binary and `http://127.0.0.1:8082/` returns 200.
+
 ## Files changed
+
+- `include/maya/kernels/lane_xor.hpp`
+- `src/ds4/ds4_iq.cu`
+- `src/hy4/hy4_kernels.cu`
+- `src/hy4/hy4_model.cu`
 
 - `include/maya/kernels/lane_xor.hpp`
 - `src/ds4/ds4_iq.cu`
