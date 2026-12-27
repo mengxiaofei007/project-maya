@@ -7691,12 +7691,19 @@ size_t attn_ws_floats(int T, int H, int kv_lora, int max_keys) {
                     (size_t) kMaxWin * H * ((max_keys + 3 + kKCmin - 1) / kKCmin)) * (kv_lora + 2);
 }
 namespace {
-// attn_kernel's heads a block: 8 on NVIDIA, 32 on AMD (HY4_ATTN_HB=8 / 16 / 32 sets it there - the same sums)
+// attn_kernel's heads a block: 8 on NVIDIA, 16 on CDNA wave64 (MI210), 32 on other AMD
+// (HY4_ATTN_HB=8 / 16 / 32 overrides - the same sums).  16 heads/block measured slightly faster than 32 on MI210
+// across decode and both prompt lengths (mean 98.8 vs 98.4, 1382.7 vs 1368.8, 1535.7 vs 1526.2 tok/s).
 int attn_heads_a_block() {
 #if defined(MAYA_USE_HIP)
     static const int hb = [] {
         const char* e = std::getenv("HY4_ATTN_HB");
-        const int v = e ? std::atoi(e) : 32;
+        const int v = e ? std::atoi(e) :
+#if defined(MAYA_HIP_WAVE64)
+                          16;
+#else
+                          32;
+#endif
         return v == 8 || v == 16 ? v : 32;
     }();
     return hb;
