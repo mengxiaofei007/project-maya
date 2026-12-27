@@ -223,6 +223,25 @@ Changes kept (`src/ds4/ds4_iq.cu`, `src/hy4/hy4_model.cu`):
 - Sanity run of the committed round-3 binary after reverting all round-4 experiments: 105.2 / 1357 / 1526 tok/s,
   70% draft acceptance.
 
+### Round 5: attention head-block geometry (`66315b33`)
+
+`attn_heads_a_block()` (`src/hy4/hy4_kernels.cu`) defaulted to 32 heads/block on all AMD GPUs (`attn_kernel<1,32>`,
+1024 threads/block). On CDNA2 wave64, switching to 16 heads/block (`attn_kernel<1,16>`, 512 threads/block) gives a
+small but consistent improvement across three runs each (bit-identical sums, `HY4_ATTN_HB` still overrides):
+
+| | 32 heads/block (round 3/4) | 16 heads/block (round 5) |
+|---|---:|---:|
+| decode aggregate (3 runs mean) | 98.4 | **98.8** |
+| prompt 2K mean | 1368.8 | **1382.7** |
+| prompt 8K mean | 1526.2 | **1535.7** |
+
+Measured final runs after making 16 the default: 102.8 / 1389 / 1531 and 103.9 / 1385 / 1541 tok/s, 70% draft
+acceptance. 12K needle check passed; `/opt/project-maya` untouched and `project-maya.service` restored.
+
+Other round-5 experiments (not kept): `HY4_ATTN_HB=8` (`attn2_kernel`, 16-byte loads) regressed decode to 91.0
+aggregate despite 1546 tok/s on 8K; `HY4_ATTN_HB=8 HY4_ATTN_OLD=1` 94.6; `HY4_DENSE_MAX=4096` / `16384`
+(indexed vs dense attention threshold) within run-to-run noise.
+
 ### Correctness and service
 
 12K-token needle test (`The registration number is ZEBRA-4821.` at the start, ~14K tokens of filler, question at
