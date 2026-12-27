@@ -322,6 +322,29 @@ Rejected in round 8 (do not repeat):
   block/CU; shrinking LDS cannot raise occupancy and the kernel is VALU-saturated.
 - Decode Q6_K GEMV micro-opts and indexer: <1% expected, not attempted.
 
+### Round 9: corrected CDNA2 `emit_f16` fusion (`4ad430ac`)
+
+A third expert subagent diagnosed why the round-8 `emit_f16` attempt failed even at 4K tokens:
+
+1. **Stride mismatch (v1):** `ldc16 = E+64` while CDNA BLAS GEMMs read `ld = M.k = E`; fixed by `ldc16 = E` on blas.
+2. **`skip_xf32` starved the BF16 router (root cause of both v1 and v2 failures):** on RDNA the kBF16 router uses a
+   dedicated F16-reuse path, but on CDNA `gemm()` converts F32 `x` (= `gp.xf`) with `k::to_bf16` and clears the x16
+   cache. Suppressing the F32 `gp.xf` store made every MoE layer route and compute FFN from stale activations —
+   fluent but wrong text at any T >= 64, and the fake +14% came from changed expert selection, not less `to_f16`.
+3. **`gp.xh16`-aliased emission (v1)** was clobbered by the router's `to_bf16` write; v2 moved `cur16` to a
+   disjoint `gp.xh16 + T*E` region.
+
+Correct patch (`src/hy4/hy4_model.cu`, gated by `HY4_CDNA_EMIT_F16=0`, default on wave64):
+`emit_f16` enabled on CDNA blas when `2*T*E <= xh16_n` with `ldc16=E` and `cur16 = gp.xh16 + T*E`;
+`skip_xf32` stays RDNA-only (CDNA still writes F32 `gp.xf` for the router); `skip_xa32` stays enabled with
+`q_a/k/v_a/gate.k == E` guard; `gp.x16_ptr = cur16` at both `x16_made` sites; the BF16 router path preserves an
+existing mode-1 F16 cache; `mm()` routes its B operand through `x16 = gp.x16_ptr ? gp.x16_ptr : gp.xh16` and
+clears `x16_ptr` when it runs `to_f16`; `mm_multi` clears `x16_ptr` on cleanup.
+
+Honest result (3 runs): decode 101.5–103.0 tok/s (71% acceptance), 2K 1424–1428 tok/s, **8K 1592–1611 tok/s**
+(~+0.8% vs 1598, best 1611); `to_f16_vec4_kernel` drops modestly while `hc_post_pre_prompt_kernel` grows by the
+extra F16 store. 12K needle PASS. `project-maya.service` intentionally left stopped per user request.
+
 ### Correctness and service
 
 12K-token needle test (`The registration number is ZEBRA-4821.` at the start, ~14K tokens of filler, question at
