@@ -2508,6 +2508,98 @@ __global__ void __launch_bounds__(kThreads) mv_q8_lpr16_kernel(const Jobs J) {
             if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
+// Q8_0 GEMVs with the block's activations staged once in shared memory per 32 sub-blocks (kWarps rows, or
+// 2*kWarps rows with LPR16): mv_kernel's columns, sums and order, the same bits; only the activation reads differ.
+template <int NC, bool LPR16>
+__global__ void __launch_bounds__(kThreads) mv_q8_shx_kernel(const Jobs J) {
+    pdl_wait();
+    pdl_trigger();
+    const MvJob& b = J.j[blockIdx.y];
+    const int warp = threadIdx.x >> 5, lane32 = threadIdx.x & 31;
+    const int lane = LPR16 ? (lane32 & 15) : lane32;
+    const int row = LPR16 ? ((blockIdx.x * kWarps + warp) * 2 + (lane32 >> 4)) : (blockIdx.x * kWarps + warp);
+    const bool live = row < b.n;
+    const int nsb = b.k / 32;
+    __shared__ int4 s_xa[NC][32];
+    __shared__ int4 s_xb[NC][32];
+    __shared__ float s_xd[NC][32];
+    const uint8_t* w = live ? b.w + (size_t) row * b.ld : nullptr;
+    if constexpr (LPR16) {
+        float a0[NC], a1[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) a0[c] = a1[c] = 0.0f;
+        for (int kb0 = 0; kb0 < nsb; kb0 += 32) {
+            if (kb0 > 0) __syncthreads();
+            if (warp < b.ncol) {
+                const int kx = kb0 + lane32;
+                if (kx < nsb) {
+                    const int4* xp = (const int4*) (b.xq + (size_t) warp * b.k + (size_t) kx * 32);
+                    s_xa[warp][lane32] = xp[0];
+                    s_xb[warp][lane32] = xp[1];
+                    s_xd[warp][lane32] = b.xd[(size_t) warp * nsb + kx];
+                }
+            }
+            Sub s0;
+            const int k1 = kb0 + lane;
+            if (live && k1 < nsb) decode_q8_wide(w, k1, s0);
+            __syncthreads();
+            if (live && k1 < nsb) {
+#pragma unroll
+                for (int c = 0; c < NC; ++c)
+                    if (c < b.ncol)
+                        a0[c] = fmaf(s_xd[c][lane], sub_dot<kQ8_0, kMinMV>(s0, s_xa[c][lane], s_xb[c][lane]), a0[c]);
+            }
+            const int k2 = kb0 + 16 + lane;
+            if (live && k2 < nsb) {
+                Sub s1;
+                decode_q8_wide(w, k2, s1);
+#pragma unroll
+                for (int c = 0; c < NC; ++c)
+                    if (c < b.ncol)
+                        a1[c] = fmaf(s_xd[c][16 + lane], sub_dot<kQ8_0, kMinMV>(s1, s_xa[c][16 + lane], s_xb[c][16 + lane]),
+                                      a1[c]);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const float v = lanes_sum<2>(a0[c] + a1[c]);
+                if (lane == 0 && live)
+                    b.y[(size_t) c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+            }
+    } else {
+        float acc[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+        for (int kb0 = 0; kb0 < nsb; kb0 += 32) {
+            if (kb0 > 0) __syncthreads();
+            const int kb = kb0 + lane32;
+            if (warp < b.ncol && kb < nsb) {
+                const int4* xp = (const int4*) (b.xq + (size_t) warp * b.k + (size_t) kb * 32);
+                s_xa[warp][lane32] = xp[0];
+                s_xb[warp][lane32] = xp[1];
+                s_xd[warp][lane32] = b.xd[(size_t) warp * nsb + kb];
+            }
+            Sub s;
+            if (live && kb < nsb) decode_q8_wide(w, kb, s);
+            __syncthreads();
+            if (live && kb < nsb) {
+#pragma unroll
+                for (int c = 0; c < NC; ++c)
+                    if (c < b.ncol)
+                        acc[c] = fmaf(s_xd[c][lane32], sub_dot<kQ8_0, kMinMV>(s, s_xa[c][lane32], s_xb[c][lane32]),
+                                      acc[c]);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const float v = warp_sum(acc[c]);
+                if (lane32 == 0 && live)
+                    b.y[(size_t) c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+            }
+    }
+}
 // Short-K Q4_0 GEMV (R rows/warp, LPR = 32 / R lanes/row): eliminates idle lanes on low-rank Q4_0 matrices
 // (e.g. k=128 -> nsb=4 with R=8/LPR=4 runs 100% warp utilization instead of 12.5%, exact same reduction tree).
 template <int NC, int R>
@@ -4561,6 +4653,49 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
         }
     }
     if constexpr (T == kQ8_0) {
+        static const bool q8_shx_on = [] {
+            const char* e = std::getenv("MAYA_IQ_Q8_SHX");
+            if (e != nullptr && *e) return std::atoi(e) != 0;
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
+            return true;
+#else
+            return false;
+#endif
+        }();
+        if (q8_shx_on && wide && max_c >= 2 && max_c <= 8) {
+            bool all16 = true, all32 = true;
+            for (int i = 0; i < nj; ++i) {
+                const int nsb = J.j[i].k / 32;
+                all16 = all16 && nsb >= 16 && (nsb & 31) == 16;
+                all32 = all32 && nsb >= 32 && (nsb & 31) == 0;
+            }
+            if (all16 || all32) {
+#define Q8S_(NC, LP) pdl_launch(mv_q8_shx_kernel<NC, LP>, g, kThreads, 0, s, J)
+                if (all16) {
+                    const dim3 g((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
+                    if (max_c <= 2) Q8S_(2, true);
+                    else if (max_c <= 3) Q8S_(3, true);
+                    else if (max_c <= 4) Q8S_(4, true);
+                    else if (max_c <= 5) Q8S_(5, true);
+                    else if (max_c <= 6) Q8S_(6, true);
+                    else if (max_c <= 7) Q8S_(7, true);
+                    else Q8S_(8, true);
+                    return;
+                }
+                {
+                    const dim3 g((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
+                    if (max_c <= 2) Q8S_(2, false);
+                    else if (max_c <= 3) Q8S_(3, false);
+                    else if (max_c <= 4) Q8S_(4, false);
+                    else if (max_c <= 5) Q8S_(5, false);
+                    else if (max_c <= 6) Q8S_(6, false);
+                    else if (max_c <= 7) Q8S_(7, false);
+                    else Q8S_(8, false);
+                    return;
+                }
+#undef Q8S_
+            }
+        }
         static const int q8_lpr16_env = [] {
             const char* v = std::getenv("MAYA_IQ_Q8_LPR16");
             if (v == nullptr || v[0] == '\0') return -1;

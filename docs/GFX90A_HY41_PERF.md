@@ -495,6 +495,53 @@ Profile notes (kernel trace on the round-12 build): decode GPU work ~6.6 s in a 
 HC 0.44 s (6.7%), `attn_kernel` 0.43 s (6.5%).  Prompt (~18.2 s GPU) is still dominated by `set_tc` 7.02 s
 (39%) and hipBLASLt 6.86 s (38%), then other 1.81 s, HC 0.80 s, softmax 0.68 s, to_f16 0.62 s.
 
+### Round 13: Q8_0 shared-activation GEMV and HC N=6 specialization
+
+Baseline: round-12 HEAD `80e23634` (default config, auto chunk 8192).  Round-13 final default configuration
+(3 consecutive runs):
+
+| | round 12 HEAD | round 13 final | change |
+|---|---:|---:|---:|
+| decode median (3 x 256) | 111.5 / 111.5 / 112.0 | **114.5 / 114.9 / 114.0** | ~+2.5% |
+| decode aggregate (768 / total ms) | 109.78 / 109.91 / 109.90 | **111.69 / 112.08 / 112.29** | ~+2.0% |
+| prompt 2K (median of 3) | 1503 / 1501 / 1502 | 1494 / 1505 / 1500 | neutral |
+| prompt 8K (median of 3) | 1771 / 1773 / 1759 | 1740 / 1782 / 1771 | neutral |
+| DFly2 draft acceptance | 71% | 71% | unchanged |
+
+Final 12K needle PASS (answer identical to round 11/12 binaries).  Service remains stopped and
+`/opt/project-maya/build-hip/maya-hy4` is the original untouched v1.2.43.
+
+Changes kept:
+
+1. **Q8_0 shared-activation GEMV** (`src/ds4/ds4_iq.cu`, `mv_q8_shx_kernel<NC,LPR16>`): the dense Q8_0 GEMV
+   path (`mv_kernel<T,NC,true>` for `nsb % 32 == 0` and `mv_q8_lpr16_kernel<NC>` for `nsb % 32 == 16`) now stages
+   each block's activations once in shared memory per 32 sub-blocks, shared across the 8 rows (plain) or 16 rows
+   (LPR16) of the block.  Every lane keeps its kb order (`lane, lane+32...` or the LPR16 `a0/a1` split), its
+   `decode_q8_wide`, its `sub_dot<kQ8_0,kMinMV>` and its final `warp_sum` / `lanes_sum<2>` order - bit-identical.
+   NC 2..8 and `MAYA_IQ_Q8_SHX=0` disables.  Standalone matrix shapes improved 20-37% on NC=6 (e.g. 1536x3072
+   12.3->9.1 us, 3072x1536 13.4->9.3 us, 13824x3072 72.7->45.6 us); integrated decode +~1.6% (Q8_SHX-only runs
+   aggregate 111.28-111.89 vs round-12 109.78-109.91).
+2. **HC=4 `hc_fin_a4_kernel<NQ>` specialization** (`src/hy4/hy4_kernels.cu`): the round-12 HC=4 kernel still
+   looped over 8 q-chunks; templating on `NQ = ceil(E/512)` (Hy4 E=3072 -> `NQ=6`) removes the two always-dead
+   chunks (25% of the per-token work) and 8 registers.  Dispatch switch covers NQ 1..8 with the generic HC kernel
+   kept for `hc != 4`.  Combined round-13 decode aggregate 112.02 avg vs 111.62 Q8-only (~+0.4%).
+
+Rejected in round 13 (do not repeat):
+
+- **Expert IQ2_XXS/IQ3_XXS weight prefetch** (`Ahead` Raw for gate_up/down, `MAYA_IQ_EH_PF=1`): clean A/B
+  aggregate 112.44/112.04 with it off vs 111.5+/- with it on (no stable gain; one outlier 110.03); removed.
+- **Expert shared-activation staging** (`gate_up_shx_kernel` / `down_shx_kernel`, single and double-buffered,
+  `MAYA_IQ_EX_SHX=1`): clean A/B 112.43/112.29 (on) vs 112.68/112.27 (off) - neutral at ~+0.1%, extra barriers
+  offset reduced L1 traffic; removed.
+- **hipBLASLt re-tune with 64 candidates + 128 MB workspace**: 2K ~1510-1520, 8K ~1786-1792 seemed slightly
+  better, but the changed prompt GEMM kernels altered the warm-up sample and dropped the benchmark's DFly2
+  draft acceptance from 71% to 68% (decode measured ~102-104); reverted to old picks/64 MB/16 candidates.  Pack
+  `lt-picks.txt` left at 249 lines (`bench/lt-picks-249.txt`).
+- Standalone Q6_K experiments: R=2/4 always slower on all shapes (register pressure); block sizes 512/1024
+  gave no gain over 256 (only +-2% on small shapes); not integrated.
+- `attn_kernel` occupancy variants (kTile 16 / launch_bounds(512,2)): already rejected in round 12; current trace
+  shows attention is near FP32 VALU peak (~0.43 s) and further gains need algorithm changes, not occupancy.
+
 ### Correctness and service
 
 12K-token needle test (`The registration number is ZEBRA-4821.` at the start, ~14K tokens of filler, question at

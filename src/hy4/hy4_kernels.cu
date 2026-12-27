@@ -1235,12 +1235,13 @@ __global__ void __launch_bounds__(128) hc_fin_a_kernel(const float* __restrict__
 }
 // HC=4 specialization of hc_fin_a_kernel: Hy4's hyper-connection count (the four inactive channels of the generic
 // kernel cost registers and predicated FMAs; this is the same arithmetic and reduction order for hc == 4).
+template <int NQ>
 __global__ void __launch_bounds__(128) hc_fin_a4_kernel(const float* __restrict__ x, int E,
                                                        const float* __restrict__ part, const float* __restrict__ scale,
                                                        const float* __restrict__ base, float eps, float hc_eps,
                                                        float mag, float* __restrict__ cur, float* __restrict__ post,
                                                        float* __restrict__ mix_out, float* __restrict__ wsum) {
-    constexpr int kPer = 8, kBd = 512, HC = 4;
+    constexpr int kPer = NQ, kBd = 512, HC = 4;
     const int t = blockIdx.y, w = blockIdx.x * kFinSplitW + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     const int vt = w * 32 + lane;
     __shared__ float s_mix[kMaxM + 1], s_pre[HC];
@@ -7670,10 +7671,20 @@ bool hc_pre(const float* x, int T, int hc, int E, const float* fn, const float* 
         if (split && norm_w != nullptr && E <= 512 * 8 && E % 32 == 0 && T <= 4096) {
             float* wsum = hc_wsum_buf(T);
             if (wsum) {
-                if (hc == 4)
-                    hc_fin_a4_kernel<<<dim3(16 / kFinSplitW, (unsigned) T), 32 * kFinSplitW, 0, s>>>(
-                        x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum);
-                else
+                if (hc == 4) {
+                    const dim3 g4(16 / kFinSplitW, (unsigned) T);
+                    const int nq = (E + 511) / 512;
+                    switch (nq) {
+                        case 1: hc_fin_a4_kernel<1><<<g4, 32 * kFinSplitW, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                        case 2: hc_fin_a4_kernel<2><<<g4, 32 * kFinSplitW, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                        case 3: hc_fin_a4_kernel<3><<<g4, 32 * kFinSplitW, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                        case 4: hc_fin_a4_kernel<4><<<g4, 32 * kFinSplitW, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                        case 5: hc_fin_a4_kernel<5><<<g4, 32 * kFinSplitW, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                        case 6: hc_fin_a4_kernel<6><<<g4, 32 * kFinSplitW, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                        case 7: hc_fin_a4_kernel<7><<<g4, 32 * kFinSplitW, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                        default: hc_fin_a4_kernel<8><<<g4, 32 * kFinSplitW, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                    }
+                } else
                     hc_fin_a_kernel<<<dim3(16 / kFinSplitW, (unsigned) T), 32 * kFinSplitW, 0, s>>>(
                         x, hc, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum);
                 hc_fin_b_kernel<<<dim3((unsigned) ((E + 255) / 256), (unsigned) T), 256, 0, s>>>(cur, E, wsum, norm_w,
