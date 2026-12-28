@@ -2577,6 +2577,8 @@ __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? MV
         // Cooperative per-block LDS staging of activations + q6k_neg32_sum16 across all kWarps=8 warps:
         // warp c loads column c once and computes nlo/nhi once (cuts q6k_neg32_sum16 __dp4a ops and L1/L2
         // activation traffic by up to 8x while overlapping weight decode_q6k_u6 before __syncthreads()).
+        // (r15: a C64 two-chunk variant with half the barriers measured neutral on the kernel trace - the
+        //  chunk pass is not barrier-latency bound the way the 2.6us/iteration model assumed; reverted.)
         __shared__ int4 s_xa[NC][32];
         __shared__ int4 s_xb[NC][32];
         __shared__ float s_xd[NC][32];
@@ -2925,7 +2927,12 @@ static int rows_a_warp(int max_n, int max_c, bool q6 = false) {
     const int sms = dev_sm_count();
 #if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
     // CDNA wave64: 1 row a warp (mv_rows_kernel R=1 keeps VGPRs ~52 and occupancy high, with the cooperative
-    // shared-memory activation staging); R=2 measured ~6% slower on gfx90a's decode.
+    // shared-memory activation staging); R=2 measured ~6% slower on gfx90a's decode - globally.  The r15 kernel
+    // cost model (T ~= resident_waves x ceil(nsb/32) x 2.6us) says the small, single-wave shapes (blocks <= ~800,
+    // e.g. wo 384, q_a 128, kv_a+gate's dead blocks) are latency-bound with no spare waves to hide the chunk
+    // barriers; MAYA_IQ_MV_RW2=1 tries R=2 for exactly those (bit-exact: the per-row kb order is unchanged).
+    static const bool rw2 = std::getenv("MAYA_IQ_MV_RW2") != nullptr;
+    if (rw2 && max_c == 1 && sms > 0 && (max_n + 7) / 8 <= 800) return 2;
     return 1;
 #endif
 #if defined(MAYA_USE_HIP)
@@ -4080,7 +4087,11 @@ static int tc_rows_mult() {   // (set_tc_kernel's RM for this device: DS4_IQ_TC_
     int k = known[dev].load(std::memory_order_relaxed);
     if (k == 0) {
         cudaDeviceProp prop{};
-        k = cudaGetDeviceProperties(&prop, dev) == cudaSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ? 4 : 1;
+        // gfx90a: RM=2 measured -15.6% set_tc / -7% prompt8k kernel time over RM=1 after the round-12 swizzled
+        // kLdTile=32 tiles (the earlier RM=2 rejections predate that tile layout); RM=4 is still worse.
+        k = cudaGetDeviceProperties(&prop, dev) == cudaSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ? 4
+            : std::strncmp(prop.gcnArchName, "gfx90a", 6) == 0 ? 2
+            : 1;
         known[dev].store(k, std::memory_order_relaxed);
     }
     return k;
@@ -4367,7 +4378,11 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 #endif
         // a block's rows, 64 x rm, for the sets whose busiest expert has more than 64 rows: 4 on AMD gfx11, 2 on Volta
         const int rm = tc_rows_mult();
-        if (rm > 1 && a.max_rows > BM) {
+        // (r15: RM=2 wins where the experts fill their 128-row tile - the 8K read's ~256 rows an expert, +2.9%
+        //  bench and -16% set_tc kernel time - but loses ~12% of the 2K read where the average is 64 and RM=1's
+        //  64-row tile is exactly full.  Gate it on the chunk's average rows per expert.)
+        const int avg_rows = a.n_exp > 0 ? (int) ((a.bounds[a.n_exp] - a.bounds[0]) / a.n_exp) : 0;
+        if (rm > 1 && a.max_rows > BM && avg_rows > 100) {
             dim3 g2 = grid;
             g2.x = (unsigned) ((a.max_rows + BM * rm - 1) / (BM * rm));
             if (rm == 4) pdl_launch(set_tc_kernel<T, GU, EPI, 4>, g2, kThreads, 0, s, b);
