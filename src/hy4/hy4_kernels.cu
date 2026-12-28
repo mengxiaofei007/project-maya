@@ -2815,12 +2815,37 @@ constexpr int kRowW = 288;   // words a row (kv_lora 512 + rope 64, F16)
 // key is read into: 8 (NVIDIA), 32 on AMD (a gathered key read once for 32 heads rather than 4 times: the indexed
 // layers' prompt attention past the dense span and the decode steps' attention are bound by those reads on a Radeon)
 // 4-bit: FMT = 0 F16 / 1 Q8 / 2 NVFP4 / 3 RQ4.  FMT 0/1 stay the original code path.
+// HY4_ATTN_Q8ST: bit-exact Q8 staging (fixed warp row, col = lane + 32*k, no /288 %288) + float2 ws stores (default 1, 0 off).
+__host__ __device__ static int attn_q8_st_mode() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return 1;
+#else
+    static const int v = [] {
+        const char* e = std::getenv("HY4_ATTN_Q8ST");
+        return e != nullptr && *e != '\0' ? std::atoi(e) : 1;
+    }();
+    return v;
+#endif
+}
+
+// HY4_ATTN_Q8ST2=1 additionally keeps row indices in registers instead of LDS rows[] (off by default: no extra gain over Q8ST).
+__host__ __device__ static int attn_q8_st2_mode() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return 0;
+#else
+    static const int v = [] {
+        const char* e = std::getenv("HY4_ATTN_Q8ST2");
+        return e != nullptr && *e != '\0' ? std::atoi(e) : 0;
+    }();
+    return v;
+#endif
+}
 template <int FMT, int HB = 8, bool BATCH = false, typename B = NoBatch>
 __global__ void __launch_bounds__(32 * HB) attn_kernel(const float* __restrict__ q, int H, const void* __restrict__ cache_v,
                                                        int ring, const int* __restrict__ keys, int ldk,
                                                        const int* __restrict__ lo, const int* __restrict__ nk, float scale,
                                                        int nchunk, int kc, float* __restrict__ ws, int rb, bool fast4,
-                                                       B caches = {}) {
+                                                       B caches = {}, int q8_st = attn_q8_st_mode(), int q8_st2 = attn_q8_st2_mode()) {
     __shared__ __half2 tile[kTile][kRowW];
     __shared__ int rows[kTile];
     __shared__ float q4[(FMT >= 2) ? 512 : 1];   // (4-bit: legacy block-wide scratch; fast4 path does not use it)
@@ -2845,12 +2870,15 @@ __global__ void __launch_bounds__(32 * HB) attn_kernel(const float* __restrict__
     for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
     for (int kt = k0; kt < k1; kt += kTile) {
         const int nt = min(kTile, k1 - kt);
-        __syncthreads();
-        if ((int) threadIdx.x < nt) {
-            const int p = keys ? keys[(size_t) t * ldk + kt + threadIdx.x] : (lo ? lo[t] : 0) + kt + (int) threadIdx.x;
-            rows[threadIdx.x] = ring > 0 ? p % ring : p;
+        const bool reg_rows = (FMT == 1 && q8_st && q8_st2);
+        if (!reg_rows) {
+            __syncthreads();
+            if ((int) threadIdx.x < nt) {
+                const int p = keys ? keys[(size_t) t * ldk + kt + threadIdx.x] : (lo ? lo[t] : 0) + kt + (int) threadIdx.x;
+                rows[threadIdx.x] = ring > 0 ? p % ring : p;
+            }
+            __syncthreads();
         }
-        __syncthreads();
         if constexpr (FMT >= 2) {
             if (fast4) {
                 // Warp-per-row dequant into K_rot; Q is rotated once per head and the output is
@@ -2889,18 +2917,40 @@ __global__ void __launch_bounds__(32 * HB) attn_kernel(const float* __restrict__
                 }
             }
         } else {
-            for (int i = threadIdx.x; i < nt * kRowW; i += blockDim.x) {
-                const int r = i / kRowW, col = i % kRowW;
-                if constexpr (FMT == 1) {
-                    const uint8_t* rp = (const uint8_t*) cache_v + (size_t) rows[r] * rb;
-                    if (col < 256) {
-                        const char2 qv = *(const char2*) (rp + 2 * col);
-                        const float d = __half2float(*(const __half*) (rp + 512 + 2 * (col >> 4)));
-                        tile[r][col] = __floats2half2_rn(d * (float) qv.x, d * (float) qv.y);
-                    } else {
-                        tile[r][col] = *(const __half2*) (rp + 544 + 4 * (col - 256));
+            if constexpr (FMT == 1) {
+                if (q8_st) {
+                    // Bit-exact Q8 staging: lane covers col = lane + 32*k (k<8) and 256+lane (rope), no /288 %288.
+                    const int w0 = threadIdx.x >> 5, nw = blockDim.x >> 5;
+                    for (int r = w0; r < nt; r += nw) {
+                        const int row_s = reg_rows
+                            ? [&]() { const int pk = keys ? keys[(size_t) t * ldk + kt + r] : (lo ? lo[t] : 0) + kt + r; return ring > 0 ? pk % ring : pk; }()
+                            : rows[r];
+                        const uint8_t* rp = (const uint8_t*) cache_v + (size_t) row_s * rb;
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            const int col = lane + 32 * k;
+                            const char2 qv = *(const char2*) (rp + 2 * col);
+                            const float d = __half2float(*(const __half*) (rp + 512 + 2 * ((lane >> 4) + 2 * k)));
+                            tile[r][col] = __floats2half2_rn(d * (float) qv.x, d * (float) qv.y);
+                        }
+                        tile[r][256 + lane] = *(const __half2*) (rp + 544 + 4 * lane);
                     }
                 } else {
+                    for (int i = threadIdx.x; i < nt * kRowW; i += blockDim.x) {
+                        const int r = i / kRowW, col = i % kRowW;
+                        const uint8_t* rp = (const uint8_t*) cache_v + (size_t) rows[r] * rb;
+                        if (col < 256) {
+                            const char2 qv = *(const char2*) (rp + 2 * col);
+                            const float d = __half2float(*(const __half*) (rp + 512 + 2 * (col >> 4)));
+                            tile[r][col] = __floats2half2_rn(d * (float) qv.x, d * (float) qv.y);
+                        } else {
+                            tile[r][col] = *(const __half2*) (rp + 544 + 4 * (col - 256));
+                        }
+                    }
+                }
+            } else {
+                for (int i = threadIdx.x; i < nt * kRowW; i += blockDim.x) {
+                    const int r = i / kRowW, col = i % kRowW;
                     tile[r][col] = ((const __half2*) cache_v)[(size_t) rows[r] * kRowW + col];
                 }
             }
@@ -2964,8 +3014,8 @@ __global__ void __launch_bounds__(32 * HB) attn_kernel(const float* __restrict__
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        o[2 + 2 * (lane + 32 * i)] = acc[2 * i];
-        o[2 + 2 * (lane + 32 * i) + 1] = acc[2 * i + 1];
+        if (q8_st) *reinterpret_cast<float2*>(o + 2 + 2 * (lane + 32 * i)) = make_float2(acc[2 * i], acc[2 * i + 1]);
+        else { o[2 + 2 * (lane + 32 * i)] = acc[2 * i]; o[2 + 2 * (lane + 32 * i) + 1] = acc[2 * i + 1]; }
     }
 }
 // ... the same sums, sooner.  A thread's loads from the cache come back one after another, each a trip to memory - so
@@ -5046,7 +5096,8 @@ __global__ void __launch_bounds__(1024) group_par2_kernel(const int* __restrict_
                                                           int* n_groups, const int* __restrict__ slot,
                                                           float* __restrict__ w,
                                                           const unsigned long long* __restrict__ eptr,
-                                                          const int* __restrict__ who, int cap) {
+                                                          const int* __restrict__ who, int cap,
+                                                          int gp_fast = 0) {
     // (cap > 0: an expert with more than cap entries - a window of more than cap tokens that route to it - is as many
     //  groups of at most cap, its entries in their order: the kernels that take the groups then need no more than cap
     //  entries an expert, and an entry's sums are its own whatever group it is in)
@@ -5054,7 +5105,8 @@ __global__ void __launch_bounds__(1024) group_par2_kernel(const int* __restrict_
     __shared__ int sc[1024];
     __shared__ int wt[32], wf[32], wo[32], wg[32];
     const int e = threadIdx.x, n_ent = T * n_used, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    sc[e] = 0;
+    if (gp_fast) { for (int i = threadIdx.x; i < n_exp; i += blockDim.x) sc[i] = 0; }
+    else sc[e] = 0;
     int mine = -1;
     if (e < n_ent) {
         const int x = ids[e];
@@ -5106,8 +5158,14 @@ __global__ void __launch_bounds__(1024) group_par2_kernel(const int* __restrict_
             grp_start[gi + q] = off + q * cap;   // (ng 1: off)
         }
         int k = off;
-        for (int i = 0; i < n_ent; ++i)
-            if (ent[i] == e) grp_ent[k++] = (i / n_used) * 16 + i % n_used;
+        if (gp_fast) {
+#pragma unroll 4
+            for (int i = 0; i < n_ent; ++i)
+                if (ent[i] == e) grp_ent[k++] = (i / n_used) * 16 + i % n_used;
+        } else {
+            for (int i = 0; i < n_ent; ++i)
+                if (ent[i] == e) grp_ent[k++] = (i / n_used) * 16 + i % n_used;
+        }
     }
     if (e == n_exp - 1) {
         grp_start[Sg] = Sc;
@@ -8691,8 +8749,13 @@ bool group_experts(const int* ids, int T, int n_used, int n_exp, const uint8_t* 
     bool capped = false;
     if (!serial && par2 && n_exp <= 1024 && T * n_used <= 16 * 16) {
         const int cp = cap_on && cap > 0 && T > cap ? cap : 0;
-        group_par2_kernel<<<1, 1024, 0, s>>>(ids, T, n_used, n_exp, base, stride, grp_ptr, grp_start, grp_ent, n_groups,
-                                             slot, w, eptr, who, cp);
+        static const bool gp2_fast = [] {
+            const char* e = std::getenv("HY4_GP2_FAST");
+            return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+        }();
+        const bool gf = gp2_fast && n_exp <= 512 && T * n_used <= 512;
+        group_par2_kernel<<<1, gf ? 512 : 1024, 0, s>>>(ids, T, n_used, n_exp, base, stride, grp_ptr, grp_start, grp_ent, n_groups,
+                                                        slot, w, eptr, who, cp, gf ? 1 : 0);
         capped = cp > 0;
     } else if (!serial && n_exp <= 1024) {
         group_par_kernel<<<1, 1024, 0, s>>>(ids, T, n_used, n_exp, base, stride, grp_ptr, grp_start, grp_ent, n_groups,

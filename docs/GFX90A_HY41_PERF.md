@@ -837,3 +837,99 @@ Methodology lessons for future macro rounds:
   for clean `set_tc` verification (~1% noise). Isolated single-kernel microbenchmarks do not
   reproduce multi-stream decode overlap behaviour (grouped experts ran ~3x slower in an
   isolated tight loop than in production overlap).
+
+## Round 20: decode attention Q8 staging and `group_par2` fast block (macro decode median +4.75% and aggregate +4.26%, 6 vs 6 non-overlapping, bit-exact)
+
+Baseline is round-19 local branch commit `cf55058c` (`set_tc` software pipeline ON by default).
+Source change is only `src/hy4/hy4_kernels.cu`. Both kept changes are default ON and strictly
+bit-exact (greedy token outputs identical to round 19, draft acceptance unchanged at 71%).
+
+### Kept change 1: `HY4_ATTN_Q8ST=1` (`q8_st` in `attn_kernel`, env `HY4_ATTN_Q8ST=0` restores round-19 path)
+
+In Q8 (`FMT == 1`) `attn_kernel` on wave64 (`HB = 16`), the KV staging loop previously assigned a
+flat index `i = threadIdx.x; i < nt * 288; i += 256` and computed `r = i / 288`, `col = i % 288`
+per element, plus two separate scalar `float` stores per lane at the end into `ws` (adjacent lanes
+stride-2 apart, half sector utilization).
+
+With `q8_st` on:
+- Each warp handles whole rows `r = warp; r < nt; r += nwarps` and lane reads fixed columns
+  `col = lane + 32*k` for `k = 0..7` (covering 0..255) and `256 + lane` for rope (256..287).
+  This eliminates every `/288` and `%288` magic-number division and makes each warp's 32 lanes
+  read contiguous `char2` pairs.
+- Scale index uses the exact integer identity `(lane >> 4) + 2*k` (for `col = lane + 32*k` with
+  `0 <= lane < 32`, `col >> 4 == (lane >> 4) + 2*k`), loading the same `__half` scale and computing
+  the exact same `__floats2half2_rn(d * qv.x, d * qv.y)` value into the exact same `tile[r][col]`.
+- Partial output `o[2 + 2*(lane + 32*i)]` and `+1` are written with one 8-byte-aligned `float2`
+  store (`o` has stride `512 + 2 = 514` floats, even, so byte alignment is always a multiple of 8).
+  Values, addresses, online-softmax order, `kc` and chunk count are all unchanged.
+
+Kernel-level evidence (bit-exact `q8st-bitexact.json` PASS before macro):
+- Non-draft decode kernel trace (`q8st-ktrace.json`, 2 ABBA pairs): `attn_kernel` family sum
+  `363.36 / 363.63 ms` (`HY4_ATTN_Q8ST=0`) -> `264.95 / 264.99 ms` (`HY4_ATTN_Q8ST=1`), a
+  **-27.1% (-98.5 ms)** reduction with <0.1 ms spread within each arm; decode kernel sum
+  `4.698 -> 4.615 s` (-1.8%).
+- Production DFly2 `--bench` trace (`prod-q8st-trace-summary.json`, `bk20-q8off` vs `bk20-q8on`,
+  decode slice located via `dfly_cout` markers): main queue `q=1` `attn_kernel` time
+  **405.27 -> 300.51 ms (-25.8%, -104.8 ms)** (SWA `grid(16,4)` chunks `296.9 -> 218.4 ms`,
+  `grid(65,2)` chunks `108.3 -> 82.1 ms`), and main queue `q=1` total kernel busy time
+  **5036.53 -> 4882.07 ms (-3.07%)**.
+- Stage-1 alone 12-run same-binary ABBA (`q8st-summary.json`, `Q8ST=0` vs `1`): decode median
+  mean **111.10 -> 115.07 tok/s (+3.57%)**, excl-lowest median 111.96 -> 116.70; mean aggregate
+  110.31 -> 111.50 (excl-lowest 111.06 -> 112.65); acceptance 71% in all 12 runs.
+
+### Kept change 2: `HY4_GP2_FAST=1` (fast block of `group_par2_kernel`, env `HY4_GP2_FAST=0` restores original)
+
+`group_par2_kernel` previously launched with 1024 threads (16 wave64 warps on a single CU) for
+every MoE grouping call, even though decode grouping handles `n_exp = 512` experts and
+`n_ent = T * n_used <= 512` entries. On the `n_exp <= 512 && T * n_used <= 512` path (`gf`):
+- Launch **512 threads** (8 warps instead of 16 -> cheaper block barriers), clear only `sc[0..n_exp)`
+  with a `blockDim.x` stride loop (only `sc[0..n_exp)` and prefix sums over `wt[0..15]` are ever
+  read; `wo[0..15]` depends only on `wt[0..15]`), and `#pragma unroll 4` the per-expert serial
+  `ent` scan that writes `grp_ent`.
+- Every output (`grp_ptr`, `grp_start`, `grp_ent`, `n_groups`, `w`) is written in the exact same
+  index order with the exact same values (`gp2-bitexact.json` PASS: 3x64 greedy + 12K needle).
+
+Incremental 12-run same-binary ABBA on the `Q8ST=1` binary (`gp2-summary.json`, `HY4_GP2_FAST=0` vs `1`):
+- Aggregate mean **113.58 -> 115.42 (+1.62%)**, excl-lowest aggregate **113.98 -> 115.74**;
+  decode median mean **115.17 -> 117.47 (+2.0%)** (sorted `val=1` aggs
+  `[113.81, 115.44, 115.68, 115.72, 115.91, 115.95]` vs `val=0`
+  `[111.53, 113.02, 113.32, 114.10, 114.59, 114.89]`); 71% acceptance in all 12 runs.
+
+### Final shipped default validation (`bench/r20-final-summary.json`, binary `maya-hy4-r20-final`)
+
+Same-binary 12-run ABBA (`[0,1,1,0]*3`) comparing the exact round-19 code paths
+(`HY4_ATTN_Q8ST=0 HY4_GP2_FAST=0`, `val=0`) against pure default `{}` (`val=1`):
+
+| Metric | Round-19 paths (`val=0`) | Round-20 default (`val=1`) | Change |
+|---|---:|---:|---|
+| Decode median tok/s mean (of 3 per run) | 111.63 (`[99.3,109.5,114.2,115.4,115.6,115.8]` sorted) | **116.93** (`[116.4,116.4,116.8,117.1,117.2,117.7]`) | **+5.30 tok/s (+4.75%)** |
+| Decode aggregate tok/s mean (harmonic of 3) | 110.19 (`[97.03,110.58,113.01,113.39,113.53,113.61]`) | **114.90** (`[113.89,114.49,114.73,115.18,115.50,115.60]`) | **+4.71 tok/s (+4.26%)** |
+| Excl.-lowest mean aggregate | 112.82 | **115.10** | **+2.28 tok/s (+2.02%)** |
+| Excl.-lowest mean median | 114.10 | **117.04** | **+2.94 tok/s (+2.58%)** |
+| Prompt 2K / 8K median tok/s mean | 1529.5 / 1911.0 | 1528.8 / 1915.3 | unchanged (within noise) |
+| Draft acceptance | 71% x6 | 71% x6 | unchanged |
+
+- **Complete separation (zero overlap) for BOTH decode median and decode aggregate**: minimum
+  `val=1` median `116.4` > maximum `val=0` median `115.8`; minimum `val=1` aggregate `113.89` >
+  maximum `val=0` aggregate `113.61`.
+- Bit-exact verification on the final binary:
+  - Cross-binary pure-default `{}` vs round-19 `cf55058c` binary (`r20-final-vs-r19-bitexact.json`):
+    `same = [true, true, true]`, `needle_ok = true` (`ZEBRA-4821`), PASS.
+  - Same-binary `Q8ST=0,GP2_FAST=0,Q8ST2=0` vs `{}` (`r20-final-env-bitexact.json`):
+    `same = [true, true, true]`, `needle_ok = true`, PASS.
+
+### Default-OFF experimental toggle and rejected candidates in Round 20
+
+- `HY4_ATTN_Q8ST2` (default **0**, env `=1` enables): skips the two `rows[]` LDS barriers by
+  computing each warp's row index in registers during `q8_st` staging. Bit-exact PASS
+  (`q8st2-bitexact.json`), and combined default (`Q8ST+Q8ST2+GP2_FAST` vs `Q8ST=0`) improved macro
+  (`q8st2-summary.json`: agg 111.61 -> 114.21, med 113.12 -> 115.78), but non-draft kernel traces
+  showed `Q8ST2` adds no measurable `attn_kernel` reduction over `Q8ST` alone (`264.35` vs
+  `264.97 ms`). Kept default OFF to keep the hot loop simpler; env opt-in still works.
+- `HY4_ATTN_HB=8` (`attn2_kernel` instead of `attn_kernel` on AMD wave64): **rejected — not
+  bit-exact** (`hb8-bitexact.json`: `same = [false, true, true]`, first greedy answer diverged
+  even though needle passed and comments claimed identical sums). Macro skipped.
+- `HY4_GROUP_PAR2=0` (`group_par_kernel` instead of `group_par2_kernel`): bit-exact PASS
+  (`gp0-bitexact.json`) but macro slightly slower (`gp0-summary.json`: median mean 110.73 vs
+  113.43, excl-lowest aggregate 111.74 vs 113.73). Default kept ON.
+
