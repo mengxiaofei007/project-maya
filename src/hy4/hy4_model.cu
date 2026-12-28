@@ -7418,6 +7418,37 @@ struct Model::Impl {
             if (k < 0) k = o.m->k;
             quant = quant && o.m->k == k;
         }
+        static const bool mm_mixed = [] {
+            const char* e = std::getenv("HY4_MM_MULTI_MIXED");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        if (!quant && T <= W && outs.size() <= 64 && mm_mixed) {
+            std::vector<int> qk_keys;
+            std::map<int, std::vector<iq::MvJob>> qjobs;
+            std::vector<const Out*> nonq;
+            for (const Out& o : outs) {
+                if (o.m->type != kF32 && o.m->type != kBF16 && o.m->type != kF16 && o.alpha == 1.0f) {
+                    auto& v = qjobs[o.m->k];
+                    if (v.empty()) qk_keys.push_back(o.m->k);
+                    iq::MvJob j{};
+                    j.w = o.m->w; j.ld = o.m->ld; j.type = o.m->type; j.k = o.m->k; j.n = o.m->n;
+                    j.ncol = T; j.xq = gp.xq; j.xd = gp.xd; j.y = o.y; j.ycs = o.ldy;
+                    v.push_back(j);
+                } else nonq.push_back(&o);
+            }
+            if (!qk_keys.empty() && !nonq.empty()) {   // e.g. F32 ix_k no longer breaks quant batching
+                gp.x16_made = nullptr; gp.x16_ptr = nullptr; gp.x16_mode = 0;
+                for (const Out* o : nonq)
+                    if (!mm(gp, *o->m, x, ldx, T, o->y, o->ldy, o->alpha, pre && o->m->k == k, false, o->out_f16))
+                        return false;
+                for (int qk : qk_keys) {
+                    auto& jobs = qjobs[qk];
+                    if (!pre) k::q8_rows(x, ldx, T, qk, gp.xq, gp.xd, gp.s);
+                    if (!iq::mv(jobs.data(), (int) jobs.size(), gp.s)) return false;
+                }
+                return true;
+            }
+        }
         if (!quant || outs.size() > 64) {
             // (a prompt's GEMMs over the same x: its F16/FP8/NVFP4 rows made once - gemm's x16_made - for every matrix of its width)
             const bool reuse_x16 = T > W && (gp.x16_mode == 1 || gp.x16_mode == 3 || gp.x16_mode == 4) &&

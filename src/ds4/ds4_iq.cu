@@ -685,8 +685,11 @@ __device__ __forceinline__ void decode_q6k_u6(const uint8_t* __restrict__ row, i
         s.q[t] = (int) v;
     }
 #endif
-    s.s0 = sc[0];
-    s.s1 = sc[1];
+    {
+        const uint16_t sc2 = *(const uint16_t*) sc;   // sc is 2-byte aligned (b even, offset even)
+        s.s0 = (int) (int8_t) (sc2 & 0xffu);
+        s.s1 = (int) (int8_t) (sc2 >> 8);
+    }
     s.d = h2f(b + 208);
 }
 
@@ -710,8 +713,11 @@ __device__ __forceinline__ void decode_q6k_u6_pre(const uint8_t* __restrict__ ro
 #pragma unroll
     for (int t = 0; t < 8; ++t) s.q[t] = unpack4(lw[t], lw[t + 1], hw[t], hw[t + 1]);
     const int8_t* sc = (const int8_t*) (b + 192 + 8 * hf + 2 * qt);
-    s.s0 = sc[0];
-    s.s1 = sc[1];
+    {
+        const uint16_t sc2 = *(const uint16_t*) sc;
+        s.s0 = (int) (int8_t) (sc2 & 0xffu);
+        s.s1 = (int) (int8_t) (sc2 >> 8);
+    }
     s.d = h2f(b + 208);
 }
 
@@ -1555,7 +1561,153 @@ __global__ void __launch_bounds__(kThreads) down_shx_kernel(const Args a, int gr
     }
 }
 
-// Coalesced-SMEM short-K Q4_0 down-projection kernel (1 thread per row, R=64 rows/block, dynamic SMEM).
+// Barrier-free NE=1 plan-mode token experts (grp_ptr == nullptr -> m0 = grp, one item): no sx LDS staging,
+// only the codebook load barrier; every lane reads its own kb activation from L1 (broadcast across warps)
+// and keeps the exact sub_dot / PAIR odd-even accumulators and lanes_sum<RW> order of shx.  Bit-exact.
+template <int T, bool AH, int RW, int EPI = 0, bool PAIR = false>
+__global__ void __launch_bounds__(kThreads) gate_up_nlds_kernel(const Args a, int groups) {
+#if DS4_IQ_STRICT_FP
+#pragma clang fp contract(off)
+#endif
+    pdl_wait();
+    pdl_trigger();
+    constexpr int LPR = 32 / RW;
+    constexpr bool TWO = kBoth<EPI>;
+    constexpr bool CT = false;
+    __shared__ __align__(16) uint32_t tab[kTabW<T, CT>];
+    const int lane32 = threadIdx.x & 31, lane = lane32 % LPR;
+    const int grp = (int) blockIdx.y, bx = (int) blockIdx.x;
+    const uint8_t* blob;
+    int m0, m1;
+    if (!group(a, grp, blob, m0, m1)) return;
+    load_tab_k<T, CT>(tab);
+    __syncthreads();   // sole barrier (makes tab visible); nothing else uses shared memory
+    const size_t rb = row_bytes_t<T>(a.n_embd);
+    const int nsb = a.n_embd / 32;
+    const int row = (bx * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR;
+    const bool live = row < a.n_ff;
+    const uint8_t* g = blob + a.tr[kRole0<EPI>] + (size_t) (live ? row : 0) * rb;
+    const uint8_t* u = blob + a.tr[1] + (size_t) (live ? row : 0) * rb;
+    float ag = 0.0f, au = 0.0f, bg = 0.0f, bu = 0.0f;
+    bool odd = false;
+    Ahead<T, AH, CT> pg, pu;
+    if (live && lane < nsb) {
+        pg.load(g, lane);
+        if constexpr (TWO) pu.load(u, lane);
+    }
+    int4 xa = make_int4(0, 0, 0, 0), xb = make_int4(0, 0, 0, 0);
+    float dx = 0.0f;
+    if (lane < nsb) {
+        const int4* xp = (const int4*) (a.xq + (size_t) lane * 32);
+        xa = xp[0]; xb = xp[1];
+        dx = a.xd[lane];
+    }
+    for (int kb0 = 0; kb0 < nsb; kb0 += LPR) {
+        const int kb = kb0 + lane, kbn = kb + LPR;
+        int4 nxa = make_int4(0, 0, 0, 0), nxb = make_int4(0, 0, 0, 0);
+        float ndx = 0.0f;
+        if (kbn < nsb) {
+            const int4* xp = (const int4*) (a.xq + (size_t) kbn * 32);
+            nxa = xp[0]; nxb = xp[1];
+            ndx = a.xd[kbn];
+        }
+        Ahead<T, AH, CT> ng = pg, nu = pu;
+        Sub sg, su;
+        if (live && kb < nsb) {
+            if (kbn < nsb) {
+                ng.load(g, kbn);
+                if constexpr (TWO) nu.load(u, kbn);
+            }
+            pg.get(g, kb, tab, sg);
+            if constexpr (TWO) pu.get(u, kb, tab, su);
+        }
+        if (live && kb < nsb) {
+            if (PAIR && odd) {
+                bg = fma_no_contract(dx, sub_dot<T, EPI == 3 ? kMinU : kMinG>(sg, xa, xb), bg);
+                if constexpr (TWO) bu = fma_no_contract(dx, sub_dot<T, kMinU>(su, xa, xb), bu);
+            } else {
+                ag = fma_no_contract(dx, sub_dot<T, EPI == 3 ? kMinU : kMinG>(sg, xa, xb), ag);
+                if constexpr (TWO) au = fma_no_contract(dx, sub_dot<T, kMinU>(su, xa, xb), au);
+            }
+            pg = ng;
+            if constexpr (TWO) pu = nu;
+            if constexpr (PAIR) odd = !odd;
+        }
+        xa = nxa; xb = nxb; dx = ndx;
+    }
+    if (!live) return;
+    if constexpr (PAIR) { ag = fadd_no_fma(ag, bg); if constexpr (TWO) au = fadd_no_fma(au, bu); }
+    float* hp = &a.h[(size_t) m0 * a.n_ff + row];
+    if constexpr (TWO) {
+        const float gv = lanes_sum<RW>(ag), uv = lanes_sum<RW>(au);
+        if (lane == 0) *hp = act_out<EPI>(gv, uv, a.limit, a.pexp);
+    } else {
+        const float v = lanes_sum<RW>(ag);
+        if (lane == 0) *hp = EPI == 2 ? v : act_split(*hp, v, a.limit, a.act, a.pexp);
+    }
+}
+
+template <int T, bool AH, int RW, bool PAIR = false>
+__global__ void __launch_bounds__(kThreads) down_nlds_kernel(const Args a, int groups) {
+#if DS4_IQ_STRICT_FP
+#pragma clang fp contract(off)
+#endif
+    pdl_wait();
+    pdl_trigger();
+    constexpr int LPR = 32 / RW;
+    constexpr bool CT = false;
+    __shared__ __align__(16) uint32_t tab[kTabW<T, CT>];
+    const int lane32 = threadIdx.x & 31, lane = lane32 % LPR;
+    const int grp = (int) blockIdx.y, bx = (int) blockIdx.x;
+    const uint8_t* blob;
+    int m0, m1;
+    if (!group(a, grp, blob, m0, m1)) return;
+    load_tab_k<T, CT>(tab);
+    __syncthreads();
+    const size_t rb = row_bytes_t<T>(a.n_ff);
+    const int nsb = a.n_ff / 32;
+    const int row = (bx * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR;
+    const bool live = row < a.n_embd;
+    const uint8_t* d = blob + a.tr[2] + (size_t) (live ? row : 0) * rb;
+    float ad = 0.0f, bd = 0.0f;
+    bool odd = false;
+    Ahead<T, AH, CT> pd;
+    if (live && lane < nsb) pd.load(d, lane);
+    const int4* xbase = (const int4*) (a.hq + (size_t) m0 * a.n_ff);
+    const float* dbase = a.hd + (size_t) m0 * nsb;
+    int4 xa = make_int4(0, 0, 0, 0), xb = make_int4(0, 0, 0, 0);
+    float dx = 0.0f;
+    if (lane < nsb) {
+        xa = xbase[lane * 2]; xb = xbase[lane * 2 + 1];
+        dx = dbase[lane];
+    }
+    for (int kb0 = 0; kb0 < nsb; kb0 += LPR) {
+        const int kb = kb0 + lane, kbn = kb + LPR;
+        int4 nxa = make_int4(0, 0, 0, 0), nxb = make_int4(0, 0, 0, 0);
+        float ndx = 0.0f;
+        if (kbn < nsb) {
+            nxa = xbase[kbn * 2]; nxb = xbase[kbn * 2 + 1];
+            ndx = dbase[kbn];
+        }
+        Ahead<T, AH, CT> nd = pd;
+        Sub sd;
+        if (live && kb < nsb) {
+            if (kbn < nsb) nd.load(d, kbn);
+            pd.get(d, kb, tab, sd);
+        }
+        if (live && kb < nsb) {
+            if (PAIR && odd) bd = fma_no_contract(dx, sub_dot<T, kMinDN>(sd, xa, xb), bd);
+            else ad = fma_no_contract(dx, sub_dot<T, kMinDN>(sd, xa, xb), ad);
+            pd = nd;
+            if constexpr (PAIR) odd = !odd;
+        }
+        xa = nxa; xb = nxb; dx = ndx;
+    }
+    if (!live) return;
+    if constexpr (PAIR) ad = fadd_no_fma(ad, bd);
+    const float v = lanes_sum<RW>(ad);
+    if (lane == 0) a.part[(size_t) m0 * a.n_embd + row] = v;
+}
 // Eliminates idle lanes, uncoalesced 18-byte strided reads, and warp shuffles for short K (5 <= nsb <= 12):
 // hits 99% DRAM bandwidth on RTX 5060 Ti (nsb=5) and 1.62x speedup on RTX 3090 (nsb=9).
 template <int NE, int R, int MAX_NSB>
@@ -2224,7 +2376,11 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
 constexpr int kMaxJobs = 8;
 struct Jobs {
     MvJob j[kMaxJobs];
+    unsigned flags = 0;
+    int blk_off[kMaxJobs + 1] = {};
 };
+constexpr unsigned kJobFlat = 1u;     // flat blockIdx.x -> (job, local bx) via blk_off
+constexpr unsigned kJobQ6NCB = 2u;    // NC=1 Q6_K barrier-free direct-activation branch
 // A Q8_0 block (2-byte aligned: its scale, then 32 codes) in 9 aligned 4-byte loads where decode<kQ8_0> takes 17 of 2
 // bytes - the same codes and scale.  The 36 bytes read are the block's and, a block that starts 2 bytes past a 4-byte
 // boundary, the 2 before it; a block on a boundary, the 2 after it: inside the row where the matrix starts on a 4-byte
@@ -2236,8 +2392,16 @@ __device__ __forceinline__ void decode_q8_wide(const uint8_t* __restrict__ row, 
     const uint32_t odd = (uint32_t) ((uintptr_t) b & 2u);
     const uint32_t* m = (const uint32_t*) (b - odd);
     uint32_t w[9];
+#if defined(__HIP_DEVICE_COMPILE__)
+    using u4_a4 = uint32_t __attribute__((ext_vector_type(4), aligned(4)));
+    const u4_a4 v0 = ((const u4_a4*) m)[0], v1 = ((const u4_a4*) m)[1];   // m is 4-byte aligned by construction
+    w[0] = v0.x; w[1] = v0.y; w[2] = v0.z; w[3] = v0.w;
+    w[4] = v1.x; w[5] = v1.y; w[6] = v1.z; w[7] = v1.w;
+    w[8] = m[8];
+#else
 #pragma unroll
     for (int t = 0; t < 9; ++t) w[t] = m[t];
+#endif
 #pragma unroll
     for (int t = 0; t < 8; ++t) s.q[t] = (int) (odd ? w[t + 1] : (w[t] >> 16) | (w[t + 1] << 16));
     s.s0 = s.s1 = 1;
@@ -2533,8 +2697,10 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
     pdl_wait();
     pdl_trigger();
     __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
-    load_tab<T>(tab);
-    __syncthreads();
+    if constexpr (T == kIQ4_XS || T == kIQ4_NL || Ty<T>::TAB > 0) {
+        load_tab<T>(tab);
+        __syncthreads();
+    }
     const MvJob& b = J.j[blockIdx.y];
     const int row = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= b.n) return;
@@ -2585,9 +2751,17 @@ template <int T, int NC, int R, bool WIDE = false, bool HOLD = (NC >= 8), bool S
 __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? MV_Q6K_MAX_BLOCKS : 1) mv_rows_kernel(const Jobs J) {
     pdl_wait();
     pdl_trigger();
-    const MvJob& b = J.j[blockIdx.y];
+    int job_i = blockIdx.y, lbx = blockIdx.x;
+    if (J.flags & kJobFlat) {
+        int j = 0;
+#pragma unroll
+        for (int i = 1; i < kMaxJobs; ++i) j += (int) blockIdx.x >= J.blk_off[i] ? 1 : 0;
+        job_i = j;
+        lbx = (int) blockIdx.x - J.blk_off[j];
+    }
+    const MvJob& b = J.j[job_i];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row0 = (blockIdx.x * kWarps + warp) * R;
+    const int row0 = (lbx * kWarps + warp) * R;
     if constexpr (!SH_X) {
         if (row0 >= b.n) return;
     }
@@ -2598,6 +2772,55 @@ __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? MV
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+    if constexpr (SH_X && T == kQ6_K && HOLD && NC == 1 && R == 1) {
+        if ((J.flags & kJobQ6NCB) && b.n <= 1024) {   // uniform per block (b is J.j[job_i] for this block's job)
+            // Bit-exact NC=1 specialization: no LDS staging and no barriers (phantom rows exit at once),
+            // per-lane direct activation loads (L1 broadcast across warps) and next-chunk lw/hw prefetch kept.
+            if (row0 >= b.n) return;
+            const uint8_t* row = b.w + (size_t) row0 * b.ld;
+            float acc0 = 0.0f;
+            uint32_t lw[9], hw[9];
+            for (int kb0 = 0; kb0 < nsb; kb0 += 32) {
+                const int kb = kb0 + lane;
+                const bool live = kb < nsb;
+                int4 xa = make_int4(0, 0, 0, 0), xb = make_int4(0, 0, 0, 0);
+                float xd = 0.0f;
+                int nlo = 0, nhi = 0;
+                if (live) {
+                    const int4* xp = (const int4*) (b.xq + (size_t) kb * 32);
+                    xa = xp[0]; xb = xp[1];
+                    xd = b.xd[kb];
+                    nlo = q6k_neg32_sum16(xa);
+                    nhi = q6k_neg32_sum16(xb);
+                }
+                Sub sr;
+                if (live) {
+                    if (kb0 == 0) decode_q6k_u6(row, kb, sr);
+                    else decode_q6k_u6_pre(row, kb, lw, hw, sr);
+                }
+                const int kn = kb + 32;
+                if (kn < nsb) {
+                    const uint8_t* bn = row + (size_t) (kn >> 3) * Ty<kQ6_K>::B;
+                    const int hfn = (kn & 7) >> 2, qtn = kn & 3;
+                    const uint8_t* ql = bn + 64 * hfn + 32 * (qtn & 1);
+                    const uint8_t* qh = bn + 128 + 32 * hfn;
+                    const uint32_t* la = (const uint32_t*) (ql - ((uintptr_t) ql & 3u));
+                    const uint32_t* ha = (const uint32_t*) (qh - ((uintptr_t) qh & 3u));
+                    using u4_a4 = uint32_t __attribute__((ext_vector_type(4), aligned(4)));
+                    const u4_a4 l0 = ((const u4_a4*) la)[0], l1 = ((const u4_a4*) la)[1];
+                    const u4_a4 h0 = ((const u4_a4*) ha)[0], h1 = ((const u4_a4*) ha)[1];
+                    lw[0] = l0.x; lw[1] = l0.y; lw[2] = l0.z; lw[3] = l0.w;
+                    lw[4] = l1.x; lw[5] = l1.y; lw[6] = l1.z; lw[7] = l1.w; lw[8] = la[8];
+                    hw[0] = h0.x; hw[1] = h0.y; hw[2] = h0.z; hw[3] = h0.w;
+                    hw[4] = h1.x; hw[5] = h1.y; hw[6] = h1.z; hw[7] = h1.w; hw[8] = ha[8];
+                }
+                if (live) acc0 = fmaf(xd, sub_dot_q6k_u6(sr, xa, xb, nlo, nhi), acc0);
+            }
+            const float v = warp_sum(acc0);
+            if (lane == 0) b.y[row0] = b.alpha * v + (b.bias != nullptr ? b.bias[row0] : 0.0f);
+            return;
+        }
+    }
     if constexpr (SH_X && T == kQ6_K && HOLD && NC >= 1 && NC <= kWarps) {
         // Cooperative per-block LDS staging of activations + q6k_neg32_sum16 across all kWarps=8 warps:
         // warp c loads column c once and computes nlo/nhi once (cuts q6k_neg32_sum16 __dp4a ops and L1/L2
@@ -2795,9 +3018,17 @@ template <int NC>
 __global__ void __launch_bounds__(kThreads) mv_q8_lpr16_kernel(const Jobs J) {
     pdl_wait();
     pdl_trigger();
-    const MvJob& b = J.j[blockIdx.y];
+    int job_i = blockIdx.y, lbx = blockIdx.x;
+    if (J.flags & kJobFlat) {
+        int j = 0;
+#pragma unroll
+        for (int i = 1; i < kMaxJobs; ++i) j += (int) blockIdx.x >= J.blk_off[i] ? 1 : 0;
+        job_i = j;
+        lbx = (int) blockIdx.x - J.blk_off[j];
+    }
+    const MvJob& b = J.j[job_i];
     const int lane32 = threadIdx.x & 31, lane = lane32 & 15;
-    const int row = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * 2 + (lane32 >> 4);
+    const int row = (lbx * kWarps + (threadIdx.x >> 5)) * 2 + (lane32 >> 4);
     if (row >= b.n) return;
     const int nsb = b.k / 32;
     const uint8_t* w = b.w + (size_t) row * b.ld;
@@ -3301,9 +3532,9 @@ __global__ void __launch_bounds__(kThreads) mv_heads_reg_short_kernel(const MvJo
 // one): every output the same bits.  Only Q6_K and Q8_0 (the types Hy4's heads take), n % RW == 0.
 template <int T>
 constexpr bool kMvRows = T == kQ6_K || T == kQ8_0 || T == kQ4_K;
-template <int T, int NC, int RW>
+template <int T, int NC, int RW, bool U6 = false>
 __global__ void __launch_bounds__(kThreads) mv_heads_rows_kernel(const MvJob b0, size_t w_st, size_t xq_st,
-                                                                 size_t xd_st, size_t y_st) {
+                                                                size_t xd_st, size_t y_st) {
     pdl_wait();
     pdl_trigger();
     MvJob b = b0;
@@ -3367,8 +3598,10 @@ __global__ void __launch_bounds__(kThreads) mv_heads_rows_kernel(const MvJob b0,
         return;
     }
     __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
-    load_tab<T>(tab);
-    __syncthreads();
+    if constexpr (T == kIQ4_XS || T == kIQ4_NL || Ty<T>::TAB > 0) {
+        load_tab<T>(tab);
+        __syncthreads();
+    }
     if (row >= b.n) return;   // (a whole warp: n % RW == 0)
     const uint8_t* w = b.w + (size_t) row * b.ld;
     float acc[NC];
@@ -3376,12 +3609,19 @@ __global__ void __launch_bounds__(kThreads) mv_heads_rows_kernel(const MvJob b0,
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
     if (lane < nsb) {   // (one sub-block a lane: nsb <= LPR)
         Sub s;
-        decode<T>(w, lane, tab, s);
+        if constexpr (U6 && T == kQ6_K) decode_q6k_u6(w, lane, s);
+        else if constexpr (U6 && T == kQ8_0) decode_q8_wide(w, lane, s);
+        else decode<T>(w, lane, tab, s);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (c < b.ncol) {
                 const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) lane * 32);
-                acc[c] = fmaf(b.xd[(size_t) c * nsb + lane], sub_dot<T, kMinMV>(s, xp[0], xp[1]), acc[c]);
+                if constexpr (U6 && T == kQ6_K)
+                    acc[c] = fmaf(b.xd[(size_t) c * nsb + lane],
+                                  sub_dot_q6k_u6(s, xp[0], xp[1], q6k_neg32_sum16(xp[0]), q6k_neg32_sum16(xp[1])),
+                                  acc[c]);
+                else
+                    acc[c] = fmaf(b.xd[(size_t) c * nsb + lane], sub_dot<T, kMinMV>(s, xp[0], xp[1]), acc[c]);
             }
     }
 #pragma unroll
@@ -3939,9 +4179,30 @@ static bool ex_shx() {
     }();
     return on;
 }
+static bool ex_nlds() {
+    static const bool on = [] {
+        const char* e = std::getenv("MAYA_IQ_SHX_NOLDS");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;   // default on for NE=1 plan token experts
+    }();
+    return on;
+}
 template <int T, int NE, int EPI = 0>
 void launch_gu(const Args& a, dim3 grid, cudaStream_t s) {
     if constexpr ((T == kIQ2_XXS || T == kIQ3_XXS) && EPI == 0) {
+        if (NE == 1 && a.grp_ptr == nullptr && ex_nlds()) {
+            const bool pair = (T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1)) && gu_pair() && grid.x % 2 == 0 &&
+                              a.n_embd / 32 >= 32;
+            const bool pf = eh_pf();
+#define GN_(AH_, RW_, PR_, GG_)                                                                                     \
+    do {                                                                                                            \
+        if (pf) pdl_launch((gate_up_nlds_kernel<T, true, RW_, EPI, PR_>), GG_, kThreads, 0, s, a, (int) (GG_).y);       \
+        else pdl_launch((gate_up_nlds_kernel<T, false, RW_, EPI, PR_>), GG_, kThreads, 0, s, a, (int) (GG_).y);        \
+    } while (0)
+            if (pair) { const dim3 g(grid.x / 2, grid.y, grid.z); GN_(true, 2, true, g); }
+            else { const dim3 g = grid; GN_(true, kGuRW, false, g); }
+#undef GN_
+            return;
+        }
         if (NE <= 8 && ex_shx() && eh_pf()) {
             const bool pair = (T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1)) && gu_pair() && grid.x % 2 == 0 &&
                               a.n_embd / 32 >= 32;
@@ -4066,6 +4327,20 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
         }
     }
     if constexpr ((T == kIQ2_XXS || T == kIQ3_XXS) && NE <= 8) {
+        if (NE == 1 && a.grp_ptr == nullptr && ex_nlds()) {
+            const bool pair = dn_pair() && kDnRW == 2 && dn_pair_shape_ok(grid.x, a.n_ff) &&
+                              (T == kIQ2_XXS || dn_pair_type_ok(T, NE, kIQ3_XXS, kIQ3_S));
+            const bool pf = eh_pf();
+#define DN_(AH_, RW_, PR_, GG_)                                                                                     \
+    do {                                                                                                            \
+        if (pf) pdl_launch((down_nlds_kernel<T, true, RW_, PR_>), GG_, kThreads, 0, s, a, (int) (GG_).y);              \
+        else pdl_launch((down_nlds_kernel<T, false, RW_, PR_>), GG_, kThreads, 0, s, a, (int) (GG_).y);               \
+    } while (0)
+            if (pair) { const dim3 g(grid.x / 2, grid.y, grid.z); DN_(true, 4, true, g); }
+            else { const dim3 g = grid; DN_(true, kDnRW, false, g); }
+#undef DN_
+            return;
+        }
         if (ex_shx() && eh_pf()) {
             const bool pair = dn_pair() && kDnRW == 2 && dn_pair_shape_ok(grid.x, a.n_ff) &&
                               (T == kIQ2_XXS || dn_pair_type_ok(T, NE, kIQ3_XXS, kIQ3_S));
@@ -4893,6 +5168,31 @@ static bool mv_split16() {
     static const bool on = !(std::getenv("MAYA_IQ_MV_SPLIT16") && std::getenv("MAYA_IQ_MV_SPLIT16")[0] == '0');
     return on;
 }
+static bool mv_flat_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("MAYA_IQ_MV_FLAT");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;   // default on (round 18 kernel A/B winner)
+    }();
+    return on;
+}
+static bool q6k_ncb() {
+    static const bool on = [] {
+        const char* e = std::getenv("MAYA_IQ_Q6K_NCB");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;   // default on (b.n <= 1024 per-block guard)
+    }();
+    return on;
+}
+static void fill_flat_offsets(const Jobs& J, int nj, int rows_per_blk, Jobs& LJ) {
+    LJ = J;
+    int at = 0;
+    for (int i = 0; i < kMaxJobs; ++i) {
+        LJ.blk_off[i] = at;
+        if (i < nj) at += (J.j[i].n + rows_per_blk - 1) / rows_per_blk;
+    }
+    for (int i = nj; i <= kMaxJobs; ++i) LJ.blk_off[i] = at;
+    LJ.flags |= kJobFlat;
+}
+
 template <int T>
 void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wide = false) {
 #if !defined(MAYA_USE_HIP)
@@ -5139,13 +5439,19 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             }
             if (ok) {
                 const dim3 g16((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
-                if (max_c <= 1) pdl_launch(mv_q8_lpr16_kernel<1>, g16, kThreads, 0, s, J);
-                else if (max_c <= 2) pdl_launch(mv_q8_lpr16_kernel<2>, g16, kThreads, 0, s, J);
-                else if (max_c <= 3) pdl_launch(mv_q8_lpr16_kernel<3>, g16, kThreads, 0, s, J);
-                else if (max_c <= 4) pdl_launch(mv_q8_lpr16_kernel<4>, g16, kThreads, 0, s, J);
-                else if (max_c <= 6) pdl_launch(mv_q8_lpr16_kernel<6>, g16, kThreads, 0, s, J);
-                else if (max_c <= 7) pdl_launch(mv_q8_lpr16_kernel<7>, g16, kThreads, 0, s, J);
-                else pdl_launch(mv_q8_lpr16_kernel<8>, g16, kThreads, 0, s, J);
+                Jobs LJ = J;
+                dim3 gl = g16;
+                if (mv_flat_on()) {
+                    fill_flat_offsets(J, nj, kWarps * 2, LJ);
+                    gl = dim3((unsigned) LJ.blk_off[nj], 1u);
+                }
+                if (max_c <= 1) pdl_launch(mv_q8_lpr16_kernel<1>, gl, kThreads, 0, s, LJ);
+                else if (max_c <= 2) pdl_launch(mv_q8_lpr16_kernel<2>, gl, kThreads, 0, s, LJ);
+                else if (max_c <= 3) pdl_launch(mv_q8_lpr16_kernel<3>, gl, kThreads, 0, s, LJ);
+                else if (max_c <= 4) pdl_launch(mv_q8_lpr16_kernel<4>, gl, kThreads, 0, s, LJ);
+                else if (max_c <= 6) pdl_launch(mv_q8_lpr16_kernel<6>, gl, kThreads, 0, s, LJ);
+                else if (max_c <= 7) pdl_launch(mv_q8_lpr16_kernel<7>, gl, kThreads, 0, s, LJ);
+                else pdl_launch(mv_q8_lpr16_kernel<8>, gl, kThreads, 0, s, LJ);
                 return;
             }
         }
@@ -5273,29 +5579,35 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             // per-weight -32 sign extension with bit-identical results.
             if ((hold_mode == 2 || hold_mode == 3 || hold_mode == 4) && max_c >= 1 && max_c <= 8) {
                 const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
+                const bool use_flat_g1 = mv_flat_on() && max_c <= 1;
+                Jobs LJ = J;
+                if (use_flat_g1) fill_flat_offsets(J, nj, kWarps, LJ);
+                const dim3 g1orig = g1;
+                const dim3 gg = use_flat_g1 ? dim3((unsigned) LJ.blk_off[nj], 1u) : g1orig;
+                const Jobs& JJ = use_flat_g1 ? LJ : J;
                 if (max_c <= 1) {
-                    if (q6k_sh1) pdl_launch(mv_rows_kernel<T, 1, 1, false, true, true>, g1, kThreads, 0, s, J);
-                    else pdl_launch(mv_rows_kernel<T, 1, 1, false, true>, g1, kThreads, 0, s, J);
+                    if (q6k_sh1) pdl_launch(mv_rows_kernel<T, 1, 1, false, true, true>, gg, kThreads, 0, s, JJ);
+                    else pdl_launch(mv_rows_kernel<T, 1, 1, false, true>, gg, kThreads, 0, s, JJ);
                 } else if (max_c <= 2) {
-                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 2, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 2, 1, false, true, true>, gg, kThreads, 0, s, JJ);
                     else pdl_launch(mv_rows_kernel<T, 2, 1, false, true>, g1, kThreads, 0, s, J);
                 } else if (max_c <= 3) {
-                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 3, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 3, 1, false, true, true>, gg, kThreads, 0, s, JJ);
                     else pdl_launch(mv_rows_kernel<T, 3, 1, false, true>, g1, kThreads, 0, s, J);
                 } else if (max_c <= 4) {
-                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 4, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 4, 1, false, true, true>, gg, kThreads, 0, s, JJ);
                     else pdl_launch(mv_rows_kernel<T, 4, 1, false, true>, g1, kThreads, 0, s, J);
                 } else if (max_c <= 5) {
-                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 5, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 5, 1, false, true, true>, gg, kThreads, 0, s, JJ);
                     else pdl_launch(mv_rows_kernel<T, 5, 1, false, true>, g1, kThreads, 0, s, J);
                 } else if (max_c <= 6) {
-                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 6, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 6, 1, false, true, true>, gg, kThreads, 0, s, JJ);
                     else pdl_launch(mv_rows_kernel<T, 6, 1, false, true>, g1, kThreads, 0, s, J);
                 } else if (max_c <= 7) {
-                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 7, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 7, 1, false, true, true>, gg, kThreads, 0, s, JJ);
                     else pdl_launch(mv_rows_kernel<T, 7, 1, false, true>, g1, kThreads, 0, s, J);
                 } else {
-                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 8, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 8, 1, false, true, true>, gg, kThreads, 0, s, JJ);
                     else pdl_launch(mv_rows_kernel<T, 8, 1, false, true>, g1, kThreads, 0, s, J);
                 }
                 return;
@@ -5369,7 +5681,19 @@ bool mv_rows() {
 template <int T, int RW>
 void mv_heads_rows_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, size_t ys, cudaStream_t s) {
     const dim3 grid((unsigned) ((b.n + kWarps * RW - 1) / (kWarps * RW)), (unsigned) H);
-    if (b.ncol <= 1) pdl_launch(mv_heads_rows_kernel<T, 1, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+    static const bool hu6 = [] {
+        const char* e = std::getenv("MAYA_IQ_HU6");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }();
+    if (b.ncol <= 1) {
+        if (hu6 && (T == kQ6_K || (T == kQ8_0 && b.w != nullptr && ((uintptr_t) b.w & 3u) == 0 && b.k % 64 == 0 &&
+                                 b.ld == (size_t) b.k / 32 * 34))) {
+            pdl_launch(mv_heads_rows_kernel<T, 1, RW, true>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+            return;
+        }
+        pdl_launch(mv_heads_rows_kernel<T, 1, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+        return;
+    }
     else if (b.ncol <= 4) pdl_launch(mv_heads_rows_kernel<T, 4, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 5 && mv56()) pdl_launch(mv_heads_rows_kernel<T, 5, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 6 && mv56()) pdl_launch(mv_heads_rows_kernel<T, 6, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
@@ -6064,6 +6388,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         while (!done[i]) {
             const int t = jobs[i].type;
             Jobs J{};
+            if (q6k_ncb()) J.flags |= kJobQ6NCB;
             int nj = 0, max_n = 0, max_c = 1;
             bool wide = t == kQ8_0 && q8_wide();   // (decode_q8_wide: every job on a 4-byte boundary, rows of an even
             for (int k = i; k < n && nj < kMaxJobs; ++k) {   //  number of blocks)

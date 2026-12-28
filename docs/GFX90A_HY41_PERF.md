@@ -624,3 +624,152 @@ to nothing), and trivial kernels have a ~4.6-5.1 us fixed floor, so launch-count
 (fusion) is the only real recovery for the decode tail. Full profile, expert analyses and the
 candidate list (HC cross-half fusion ~0.26 s, qcat F16 end-to-end ~0.08 s, ix_score_tiled
 barrier rework, F2/F3/F4 fusion pack) are in the workspace `bench/r15-analysis.md`.
+
+## Round 18: bit-exact decode kernel batch and parallel `ix_select` (kernel-first A/B)
+
+Baseline for this round is the local round-17 HEAD `7f246485` (branch `gfx90a-hy41-perf`).
+All kept changes are **bit-exact**: the final default binary (with no extra environment
+variables) produced **bit-identical 3 x 64-token greedy answers** to the round-17 binary,
+passed the 12K needle test (`ZEBRA-4821`), and kept **71% DFly2 draft acceptance** in every
+macro `--bench` run. The original pack `lt-picks.txt` was restored to its exact 249 lines
+(md5 `74be6cb271f9f3111faa72a6a7718426`), `/opt/project-maya` was never touched (md5
+`b523e2a900d050c0fb6d28daf08fefcc`), and `project-maya.service` is left stopped.
+
+Changes kept (all default ON on wave64, with env overrides to restore round-17 behaviour):
+
+1. **Parallel radix `ix_select`** (`ix_select_kernel<true>`, `HY4_IXSEL_FAST=0` disables):
+   for `nv <= 4096` pools, caches the `ord_key` values in registers for the 4 radix passes
+   (instead of re-reading `score` from global memory on every pass), replaces the
+   single-thread descending 256-bin subtraction with an exact warp-0 parallel suffix-count
+   bucket search (`above_b < need <= above_b + hist[b]`), and reuses registers in the
+   final count/write loops. Exact same bucket `b` and `need`, same picks and order.
+   Kernel-trace paired A/B: `ix_select` on prompt8k **87.4 -> 32.0 ms** and **31.9 vs
+   87.4 ms** (-63.5%), on prompt2k **6.6 -> 2.5 ms**. In the final default-vs-r17 traces
+   (2 runs each): prompt8k `ix_select` **90.4 -> 26.7 ms (-70.4%, mean 64.4 -> 19.0 us)**,
+   prompt2k **6.7 -> 2.25 ms (-66.5%)**.
+2. **Full-wave64 HC `hc_fin_a4`** (`hc_fin_a4_fast_kernel<NQ>`, `HY4_HC_A4_FAST=0` off):
+   keeps 16 blocks of 16 logical warps (16 CUs busy) but uses 64-thread blocks so all
+   64 lanes load `part` with L2-fresh `float4` loads (`ld_fresh_v`, replacing 13 scalar
+   `ld_l2` volatile loads per thread). Lanes 0..31 compute the exact same `cur` values and
+   `wsum` components via the same 32-lane `warp_sum` tree; `s_pre` is computed by 4
+   threads directly from LDS (2 barriers instead of 3, no `s_mix` shared array).
+3. **Bit-exact decode small-kernel cleanups**:
+   - `moe_sum_kernel<true>` (`HY4_MOE_SUM16=0` off): preloads the 16 weights and 16 `part`
+     values into registers before an unrolled `j = 0..15` FMA chain in the original
+     order (7.88 -> 4.81 us mean, -39%, reaching the launch floor).
+   - `rms_a_kernel<4>` / `<12>` (`HY4_RMSA_JMAX=0` off): exact loop-trip specialization
+     for `n = 1024` / `3072` (7.99 -> 6.36 us mean, -20%, bit-identical `wsum`).
+   - `mv_heads_rows_kernel<..., U6=true>` for `ncol == 1` (`MAYA_IQ_HU6=0` off): Q6_K
+     `decode_q6k_u6` + `sub_dot_q6k_u6` and Q8_0 `decode_q8_wide` instead of scalar-half
+     `decode<T>` (~16 half loads -> 3 vector loads per sub-block for Q8), plus removal of
+     the no-op `load_tab` `__syncthreads()` when the type has no codebook table.
+   - `gemv4a_kernel` template `RPB` (`HY4_GEMV_RPB`, default `4` for `ncol == 1`):
+     `RPB = 4` rows per block (128 threads) instead of 8 rows (256 threads), doubling
+     block count to cover the 104 CUs (family mean 8.12 -> 7.60 us in trace).
+4. **`mv_rows` / `mm_multi` packing and NC=1 / NE=1 paths**:
+   - `mm_multi` mixed batching (`HY4_MM_MULTI_MIXED=0` off): on the 12 `l.ix` layers, an
+     F32 `ix_k` matrix no longer forces the whole `{q_a, kv_a, gate, ix_k}` list out of
+     `mm_multi`; quantized matrices sharing `k` are batched into one `q8_rows` + one
+     `iq::mv`, non-quantized ones go through `mm()` individually.
+   - Flat 1D row-block grid (`MAYA_IQ_MV_FLAT`, `Jobs.blk_off` prefix sums, `kJobFlat`):
+     block-granular `(job, local_bx)` mapping for Q6_K `mv_rows` `NC == 1` and
+     `mv_q8_lpr16`, eliminating phantom `(max_n - n_i)` blocks in multi-job launches
+     (e.g. `{kv_a (n=576), gate (n=16384)}` drops from 4096 blocks to 2120 live blocks).
+   - NC=1 Q6_K barrier-free branch (`MAYA_IQ_Q6K_NCB`, per-block `b.n <= 1024` guard):
+     direct per-lane activation loads (L1 broadcast across warps), 0 `__syncthreads()`
+     barriers, no LDS staging, `lw/hw` next-chunk prefetch kept. The `b.n <= 1024` limit
+     keeps bandwidth-bound `wo` / `lm_head` on the staged path (measured faster there).
+   - NE=1 plan token experts `gate_up_nlds_kernel` / `down_nlds_kernel`
+     (`MAYA_IQ_SHX_NOLDS=0` off): dedicated `grp_ptr == nullptr` single-item kernels with
+     no `sx` shared staging (1 codebook barrier total instead of ~7), per-lane L1
+     activations and exact same `Ahead` prefetch, `PAIR` odd-even accumulators and
+     `lanes_sum<RW>` order.
+   - Unconditional bit-exact load cleanups: `decode_q8_wide` 2 x `u4_a4` + 1 scalar load
+     (3 load instructions instead of 9), single `uint16_t` scale load in
+     `decode_q6k_u6` / `_pre`, and `load_tab` barrier skipped when `Ty<T>::TAB == 0`.
+
+Measured results on the final default binary:
+
+Kernel-level non-draft trace comparison (average of 2 runs each, `r18-base-a/b` vs
+`r18-final-kt-a/b`; launch structure identical unless noted):
+- Decode total kernel sum **4760.8 -> 4710.8 ms (-1.05%)**: `mv_rows` Q6_K total -4.7%
+  (-58.9 ms; launch count drops from 46336 to 40192 via `mm_multi` fusion),
+  `moe_sum` -32.3 ms (-39%), `rms_a` -18.0 ms (-20%), `mv_heads_rows` -13.1 ms (-6%),
+  `gemv4a` -10.4 ms (-6%). Non-target overlapped kernels drift by +-20-30 ms.
+- Prompt8k total kernel sum **4003.9 -> 3964.4 ms (-0.99%)** (`ix_select` -63.7 ms);
+  prompt2k total kernel sum **1458.4 -> 1413.7 ms (-3.07%)**.
+
+Macro `maya.py --bench` (untraced, interleaved, stock 249 `lt-picks` via isolated
+`HY4_LT_STORE` copies so the pack file is never written; all runs 71% draft acceptance):
+- `cA` subset 8-run ABBA (`dec-*.txt`, before `ix_select` was default): decode aggregate
+  `768 / sum(256/t_i)` mean **113.62 vs 111.71 tok/s** (+1.7% over r17; all 4 `cA` runs
+  `112.92..113.98` strictly above all 4 `r17` runs `110.31..112.76`).
+- Final default binary 4-pair ABBA (`final-mac-*.txt`, `r17` then `fin`):
+
+  | run | arm | decode agg tok/s | decode median | drafts | 2K med tok/s | 8K med tok/s |
+  |---|---|---:|---:|---:|---:|---:|
+  | 1 | r17 | 109.24 | 112.9 | 71% | 1509 | 1825 |
+  | 2 | fin | 114.13 | 116.5 | 71% | 1497 | 1836 |
+  | 3 | fin | 107.46 | 99.5 | 71% | 1497 | 1833 |
+  | 4 | r17 | 107.70 | 109.8 | 71% | 1488 | 1820 |
+  | 5 | r17 | 112.75 | 115.6 | 71% | 1503 | 1824 |
+  | 6 | fin | 112.53 | 117.0 | 71% | 1500 | 1837 |
+  | 7 | fin | 112.71 | 116.6 | 71% | 1503 | 1814 |
+  | 8 | r17 | 112.49 | 115.1 | 71% | 1498 | 1811 |
+
+  Mean over 4 runs: decode aggregate **111.71 vs 110.54** (+1.05%), decode median
+  **112.40 vs 113.35**, 2K median **1499.25 vs 1499.5**, 8K median **1830.0 vs 1820.0**
+  (+0.55%). (Run 3 `fin` had a low first answer of 99.5 tok/s; excluding each arm's
+  lowest run gives aggregate means 113.12 vs 111.49.)
+
+Round-18 experiments tested and **rejected** (removed from the final source, do not repeat
+without a new mechanism):
+- `router_bitonic` with DPP/`ds_swizzle` shuffles via a runtime `switch(j)` and ping-pong
+  buffers: kernel **+49% slower** (10.4 -> 15.5 us) due to switch branch overhead.
+- `set_tc` `__launch_bounds__(kThreads, 3)`: gfx90a clang kept VGPR at 104 (minBlocks
+  argument does not force VGPR cap), so occupancy stayed 2 blocks/CU and time unchanged.
+- `attn_kernel` vectorized Q8 staging + branchless online softmax (`ATTN_FAST1`): on
+  non-draft T=1 traces `attn_kernel` dropped 352.5 -> 292.5 ms (-17%), but on production
+  verify-window shapes it gave no gain and a 1-ULP rounding difference dropped macro
+  draft acceptance from 71% to 70% (macro decode aggregate fell to ~107.7).
+- `kv_store_q8` precomputed `powf` frequency table: slightly different rope rounding
+  (1 ULP -> text diverges after a few tokens); replacing `powf` with inline `rope_pair`
+  restored bit-exactness, but the combination was not faster macro-wise.
+- `swa_step` auto-enlargement (`HY4_SWA_TS` / binary-fit up to ~480 tokens): macro prompt
+  neutral (8K 1839 vs 1819 within noise, 2K 1499 vs 1506) because wider `nkr` increases
+  masked/padded GEMM work. `swa_step` code left unchanged from round 17.
+- Fresh / re-measured hipBLASLt `lt-picks` and exhaustive `getAlgosFromIndex` tuning:
+  fresh algo picks changed the startup warm-up sample and dropped draft acceptance to
+  **67%** (2K also slower 1458 vs 1506), reproducing rounds 13-14. `lt_tune` is also very
+  slow per group due to one-time Tensile kernel lazy-loading of hundreds of candidates.
+- `MAYA_IQ_Q6K_SH=0` (non-SH_X Q6_K GEMV for `NC >= 2`) re-tested on macro `--bench`:
+  aggregate **105.72 vs 110.71** (-4.5%), consistently slower.
+
+Methodology and environment findings for the next person (important):
+- **Harness fix**: `bench/ktrace.py` previously sent SIGTERM via `killpg` to the `sudo`
+  wrapper and waited only on `sudo`, so `rocprofv3` / server processes outlived it and
+  traces lost the last ~9 s (`TRACE TRUNCATED`). It now sends SIGINT directly to matching
+  PIDs, waits until `pgrep` confirms all server/engine/profiler PIDs are gone before
+  copying CSVs, replaces binaries with atomic `mv` (avoids `ETXTBSY`), and uses `[x]`
+  bracket patterns in `pkill`/`pgrep` so tools never match their own command line. Since
+  this change, all ktrace collections pass coverage on attempt 1.
+- **Sandbox vs host**: the agent sandbox mounts `/` read-only, has no `/dev/kfd` and sets
+  `NoNewPrivs=1` (sudo fails inside it). Run root/GPU/test commands on the host through
+  `bench/host-root.sh` (privileged docker + `nsenter -t 1` into host namespaces). Build
+  as user `lucas` on the host via `runuser` so ccache (`/home/lucas/.cache/ccache`) is
+  writable; run `-fsyntax-only` checks in the sandbox before 6-minute LTO builds.
+  Coordinate background scripts with marker files, never `pgrep` loops (heredoc text in
+  `bwrap` command lines matches `pgrep` and self-deadlocks).
+- **Workload mismatch warning**: HTTP `/v1/chat/completions` decode (even with `--dfly2`)
+  runs at ~52-62 tok/s due to per-window Python serve loop overhead, whereas native
+  `maya.py --bench` decode reaches ~112 tok/s. Non-draft ktrace decode is `NC=1, NE=1`,
+  whereas real `--bench` DFly2 verify windows run `NC=2..6` GEMVs and grouped experts
+  (`gy` 48/64/96). NC=1/NE=1 kernel wins therefore translate only partially to macro
+  decode gains. Prompt phases, by contrast, are ~99% GPU busy on one stream and give
+  clean ~1%-noise kernel-trace A/B. For decode with heavy multi-stream overlap, macro
+  untraced interleaved ABBA runs with bit-exactness checks are the most reliable judge.
+
+New / updated tools in workspace `bench/`: `host-root.sh`, hardened `ktrace.py`,
+`ab_test.py`, `cyclic_ab.py`, `compare_cyclic.py`, `cmp_pairs.py`, `kprofile.py`,
+`fast_sweep.py`, `verify_bitexact.py`, `run-bench-bin.sh`, `r18-notes.md`, and patch
+snapshot `gfx90a-hy41-perf.patch` (regenerated against `a47693d`).

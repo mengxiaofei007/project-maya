@@ -617,10 +617,10 @@ __global__ void gemv4_kernel(const W* __restrict__ w, size_t ld, int k, int n, c
 // trips, one after another.  Here the AH steps' weights and x are asked for together, then their products made in
 // gemv4_kernel's order (a column's chain x, y, z, w of step after step), and the columns' sums over the lanes go level
 // by level together - each column's own additions.  The same bits.
-template <typename W, int NC, int AH>
+template <typename W, int NC, int AH, int RPB = 8>
 __global__ void gemv4a_kernel(const W* __restrict__ w, size_t ld, int k, int n, const float* __restrict__ x, size_t ldx,
                               int ncol, float* __restrict__ y, size_t ldy, float alpha) {
-    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int row = blockIdx.x * RPB + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= n) return;
     const W* wr = w + (size_t) row * ld;
     for (int c0 = (int) blockIdx.y * NC; c0 < ncol; c0 += (int) gridDim.y * NC) {
@@ -850,7 +850,17 @@ void gemv(const W* w, size_t ld, int k, int n, const float* x, size_t ldx, int n
         static const bool nc56 = !(std::getenv("HY4_GEMV56") && std::getenv("HY4_GEMV56")[0] == '0');
 #if defined(MAYA_USE_HIP)
         if (hip_ahead >= 1 && nc56) {
-            if (ncol == 1) gemv4a_kernel<W, 1, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+            static const int rpb_env = [] {
+                const char* e = std::getenv("HY4_GEMV_RPB");
+                return e && *e ? std::atoi(e) : 4;   // default RPB=4 for ncol==1
+            }();
+            if (ncol == 1 && rpb_env == 4) {
+                const dim3 bb(128), gg((unsigned) ((n + 3) / 4), 1);
+                gemv4a_kernel<W, 1, 4, 4><<<gg, bb, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+            } else if (ncol == 1 && rpb_env == 2) {
+                const dim3 bb(64), gg((unsigned) ((n + 1) / 2), 1);
+                gemv4a_kernel<W, 1, 4, 2><<<gg, bb, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+            } else if (ncol == 1) gemv4a_kernel<W, 1, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
             else if (ncol == 2) gemv4a_kernel<W, 2, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
             else if (ncol <= 4) gemv4a_kernel<W, 4, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
             else if (ncol == 5) gemv4a_kernel<W, 5, 3><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
@@ -953,19 +963,20 @@ __global__ void rms_kernel(const float* __restrict__ x, size_t ldx, int n, const
 // squares (i = 32 w + lane + 256 j) summed in rms_kernel's order and warp_sum'd - each warp's sum aside.  Pass b: the
 // 8 sums warp_sum'd as block_sum's second step, then the row scaled and rounded as before (grid (n / 256, rows): the
 // same element a thread as rms_kernel's, so in place works).  The same sums in the same order: the same bits.
+template <int JMAX = kRmsPer>
 __global__ void __launch_bounds__(64) rms_a_kernel(const float* __restrict__ x, size_t ldx, int n,
                                                    float* __restrict__ wsum) {
     const int w = blockIdx.x * 2 + (threadIdx.x >> 5), lane = threadIdx.x & 31, vt = w * 32 + lane;
     const float* xr = x + (size_t) blockIdx.y * ldx;
-    float v[kRmsPer];
+    float v[JMAX];
 #pragma unroll
-    for (int j = 0; j < kRmsPer; ++j) {
+    for (int j = 0; j < JMAX; ++j) {
         const int i = vt + j * 256;
         v[j] = i < n ? xr[i] : 0.0f;
     }
     float ss = 0.0f;
 #pragma unroll
-    for (int j = 0; j < kRmsPer; ++j)
+    for (int j = 0; j < JMAX; ++j)
         if (vt + j * 256 < n) ss += v[j] * v[j];
     ss = warp_sum(ss);
     if (lane == 0) wsum[(size_t) blockIdx.y * 8 + w] = ss;
@@ -1232,6 +1243,73 @@ __global__ void __launch_bounds__(128) hc_fin_a_kernel(const float* __restrict__
     }
     ss = warp_sum(ss);
     if (lane == 0) wsum[(size_t) t * 16 + w] = ss;
+}
+// Full-wave (64-thread) hc_fin_a4 with 16 blocks kept on 16 CUs: lanes 0..31 compute the exact same
+// logical warp w = blockIdx.x and wsum/cur bits, while all 64 threads vector-load part via L2-fresh
+// float4 loads; s_pre computed in 4 threads directly from LDS (2 barriers instead of 3). Bit-exact.
+template <int NQ>
+__global__ void __launch_bounds__(64) hc_fin_a4_fast_kernel(const float* __restrict__ x, int E,
+                                                           const float* __restrict__ part, const float* __restrict__ scale,
+                                                           const float* __restrict__ base, float eps, float hc_eps,
+                                                           float mag, float* __restrict__ cur, float* __restrict__ post,
+                                                           float* __restrict__ mix_out, float* __restrict__ wsum) {
+    constexpr int kPer = NQ, kBd = 512, HC = 4;
+    const int t = blockIdx.y, w = blockIdx.x, lane = threadIdx.x & 31, tid = threadIdx.x;
+    const int vt = w * 32 + lane;
+    __shared__ __align__(16) float s_pre[HC];
+    __shared__ __align__(16) float s_part[kHcBlocks * (kMaxM + 1)];
+    const int HE = HC * E;
+    const float* xt = x + (size_t) t * HE;
+    float xa[kPer][HC];
+    if (tid < 32) {
+#pragma unroll
+        for (int q = 0; q < kPer; ++q) {
+            const int d = vt + q * kBd;
+#pragma unroll
+            for (int j = 0; j < HC; ++j) xa[q][j] = d < E ? xt[(size_t) j * E + d] : 0.0f;
+        }
+    }
+    constexpr int kNp = kHcBlocks * (kMaxM + 1);   // 408 (multiple of 4; row offset 408 floats = 16B multiple)
+    for (int i = (int) tid; i < kNp / 4; i += blockDim.x)
+        ((float4*) s_part)[i] = maya::kernels::ld_fresh_v((const float4*) (part + (size_t) t * kNp) + i);
+    __syncthreads();
+    if (tid < HC) {
+        const int j = tid;
+        float s16 = 0.0f;
+        for (int b = 0; b < kHcBlocks; ++b) s16 += s_part[b * (kMaxM + 1) + kMaxM];
+        float vj = 0.0f, vj1 = 0.0f;
+        for (int b = 0; b < kHcBlocks; ++b) {
+            vj += s_part[b * (kMaxM + 1) + j];
+            vj1 += s_part[b * (kMaxM + 1) + HC + j];
+        }
+        const float r = 1.0f / sqrtf(s16 / (float) HE + eps);
+        const float m0 = vj * r;
+        s_pre[j] = sigmoidf_(m0 * scale[0] + base[j]) + hc_eps;
+        if (blockIdx.x == 0) {
+            if (mix_out) mix_out[(size_t) t * (2 * HC) + j] = m0;
+            const float m1 = vj1 * r;
+            if (mix_out) mix_out[(size_t) t * (2 * HC) + HC + j] = m1;
+            post[(size_t) t * HC + j] = sigmoidf_(m1 * scale[1] + base[HC + j]) * mag + hc_eps;
+        }
+    }
+    __syncthreads();
+    float ss = 0.0f;
+    if (tid < 32) {
+        float pre[HC];
+#pragma unroll
+        for (int j = 0; j < HC; ++j) pre[j] = s_pre[j];
+#pragma unroll
+        for (int q = 0; q < kPer; ++q) {
+            float v = 0.0f;
+#pragma unroll
+            for (int j = 0; j < HC; ++j) v = fmaf(pre[j], xa[q][j], v);
+            ss += v * v;
+            const int d = vt + q * kBd;
+            if (d < E) cur[(size_t) t * E + d] = v;
+        }
+    }
+    ss = warp_sum(ss);
+    if (tid < 32 && lane == 0) wsum[(size_t) t * 16 + w] = ss;
 }
 // HC=4 specialization of hc_fin_a_kernel: Hy4's hyper-connection count (the four inactive channels of the generic
 // kernel cost registers and predicated FMAs; this is the same arithmetic and reduction order for hc == 4).
@@ -2847,7 +2925,6 @@ __global__ void __launch_bounds__(32 * HB) attn_kernel(const float* __restrict__
             }
             s = warp_sum(s) * scale;
             if (fast_sm && s > m) {
-                // Common case: one expf instead of two, and acc * 1 == acc (bit-exact).
                 const float corr = expf(m - s);
                 l = l * corr + 1.0f;
 #pragma unroll
@@ -5073,15 +5150,35 @@ __global__ void plan_lend_kernel(const int* ids, int n_used, const uint8_t* base
     const int s = slot ? slot[ids[j]] : ids[j];
     if (s >= 0 && s >= n1) plan[j] = slot_addr(base, stride, s, lend, n1);
 }
+template <bool P16 = false>
 __global__ void moe_sum_kernel(const float* __restrict__ part, int T, int n_used, int n, const float* __restrict__ w,
                                float* __restrict__ out, int stride16, const Q8Out q8) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     for (int t = (int) blockIdx.y; t < T; t += (int) gridDim.y) {
         float v = 0.0f;
-        for (int j = 0; j < n_used; ++j) {
-            const float wj = w[(size_t) t * n_used + j];
-            if (wj != 0.0f) v = fmaf(wj, part[((size_t) t * stride16 + j) * n + i], v);   // (0: the CPU lane's entry)
+        if constexpr (P16) {
+            if (n_used == 16) {
+                float pv[16], wv[16];
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    wv[j] = w[(size_t) t * n_used + j];
+                    pv[j] = part[((size_t) t * stride16 + j) * n + i];
+                }
+#pragma unroll
+                for (int j = 0; j < 16; ++j)
+                    if (wv[j] != 0.0f) v = fmaf(wv[j], pv[j], v);
+            } else {
+                for (int j = 0; j < n_used; ++j) {
+                    const float wj = w[(size_t) t * n_used + j];
+                    if (wj != 0.0f) v = fmaf(wj, part[((size_t) t * stride16 + j) * n + i], v);
+                }
+            }
+        } else {
+            for (int j = 0; j < n_used; ++j) {
+                const float wj = w[(size_t) t * n_used + j];
+                if (wj != 0.0f) v = fmaf(wj, part[((size_t) t * stride16 + j) * n + i], v);
+            }
         }
         out[(size_t) t * n + i] = v;
         if (q8.q != nullptr) q8_put(v, (size_t) t * n + i, q8);   // (n a multiple of 32: a warp's lanes together)
@@ -6707,12 +6804,13 @@ __device__ __forceinline__ uint32_t ord_key(float f) {
 }
 // a block (1024 threads) a token: the top `top` of its nv scores (radix select on the order-preserving keys, then the
 // picks in index order - the ties at the threshold the lowest indices), their kpool positions each, then the tail
+template <bool FAST = false>
 __global__ void __launch_bounds__(1024) ix_select_kernel(const float* __restrict__ score, size_t ld,
                                                          const int* __restrict__ pos, int kpool, int top,
                                                          int* __restrict__ keys, int ldk, int* __restrict__ nk) {
     __shared__ int hist[256];
     __shared__ uint32_t s_prefix, s_mask;
-    __shared__ int s_need;
+    __shared__ int s_need, s_bin, s_nd;
     __shared__ int s_gt[32], s_eq[32];   // (the warps' totals, then their offsets)
     const int t = blockIdx.x, nth = blockDim.x, tid = threadIdx.x;
     const int p = pos[t], nv = p / kpool;
@@ -6722,6 +6820,117 @@ __global__ void __launch_bounds__(1024) ix_select_kernel(const float* __restrict
         for (int i = tid; i <= p; i += nth) kt[i] = i;
         if (tid == 0) nk[t] = p + 1;
         return;
+    }
+    if constexpr (FAST) {
+        if (nv <= 4096) {
+            // Bit-exact fast path for nv <= 4096: register-cached keys, warp-0 parallel exact bucket search.
+            const int nsel = min(nv, top);
+            uint32_t thr = 0;
+            int take_eq = 0;
+            uint32_t kk[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int g = tid + j * 1024;
+                kk[j] = g < nv ? ord_key(sc[g]) : 0u;
+            }
+            if (tid == 0) { s_prefix = 0; s_mask = 0; s_need = top; }
+            __syncthreads();
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                for (int i = tid; i < 256; i += nth) hist[i] = 0;
+                __syncthreads();
+                const uint32_t pre = s_prefix, msk = s_mask;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (tid + j * 1024 < nv && (kk[j] & msk) == pre) atomicAdd(&hist[(kk[j] >> shift) & 255u], 1);
+                }
+                __syncthreads();
+                if (tid < 32) {
+                    const int lane = tid;
+                    int h[8];
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) h[u] = hist[8 * lane + u];
+                    int lsum = 0;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) lsum += h[u];
+                    int ex = lsum;
+#pragma unroll
+                    for (int o = 1; o < 32; o <<= 1) {
+                        const int pe = __shfl_up_sync(0xffffffffu, ex, o);
+                        if (lane >= o) ex += pe;
+                    }
+                    const int excl = ex - lsum;   // sum of bins below this lane's group of 8
+                    const int tot = __shfl_sync(0xffffffffu, ex, 31);
+                    const int need0 = s_need;
+                    int above = tot - (excl + lsum);   // count in bins strictly above 8*lane+7
+                    int found_b = -1, found_nd = 0;
+#pragma unroll
+                    for (int u = 7; u >= 0; --u) {
+                        const int b = 8 * lane + u;
+                        if (above < need0 && need0 <= above + h[u]) {
+                            found_b = b;
+                            found_nd = need0 - above;
+                        }
+                        above += h[u];
+                    }
+                    if (found_b >= 0) { s_bin = found_b; s_nd = found_nd; }
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    s_need = s_nd;
+                    s_prefix = pre | ((uint32_t) s_bin << shift);
+                    s_mask = msk | (255u << shift);
+                }
+                __syncthreads();
+            }
+            thr = s_prefix;
+            take_eq = s_need;
+            const int per = (nv + nth - 1) / nth, b0 = min(nv, tid * per), b1 = min(nv, b0 + per);
+            uint32_t ckk[4];
+            int cg = 0, ce = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                ckk[j] = b0 + j < b1 ? ord_key(sc[b0 + j]) : 0u;
+                if (b0 + j < b1) { cg += ckk[j] > thr; ce += ckk[j] == thr; }
+            }
+            const int lane = tid & 31, wp = tid >> 5;
+            int ia = cg, ie = ce;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int pa = __shfl_up_sync(0xffffffffu, ia, o), pe = __shfl_up_sync(0xffffffffu, ie, o);
+                if (lane >= o) { ia += pa; ie += pe; }
+            }
+            if (lane == 31) { s_gt[wp] = ia; s_eq[wp] = ie; }
+            __syncthreads();
+            if (tid < 32) {
+                const bool in = tid < (nth >> 5);
+                const int ta = in ? s_gt[tid] : 0, te = in ? s_eq[tid] : 0;
+                int wa = ta, we = te;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int pa = __shfl_up_sync(0xffffffffu, wa, o), pe = __shfl_up_sync(0xffffffffu, we, o);
+                    if (lane >= o) { wa += pa; we += pe; }
+                }
+                if (in) { s_gt[tid] = wa - ta; s_eq[tid] = we - te; }
+            }
+            __syncthreads();
+            int ng = s_gt[wp] + ia - cg, ne = s_eq[wp] + ie - ce;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int g = b0 + j;
+                if (g >= b1) continue;
+                const uint32_t k_ = ckk[j];
+                int slot = -1;
+                if (k_ > thr) { slot = ng + min(ne, take_eq); ++ng; }
+                else if (k_ == thr) { if (ne < take_eq) slot = ng + ne; ++ne; }
+                if (slot >= 0)
+                    for (int k = 0; k < kpool; ++k) kt[slot * kpool + k] = g * kpool + k;
+            }
+            __syncthreads();
+            const int ntail = p % kpool + 1;
+            for (int k = tid; k < ntail; k += nth) kt[nsel * kpool + k] = nv * kpool + k;
+            if (tid == 0) nk[t] = nsel * kpool + ntail;
+            return;
+        }
     }
     const int nsel = min(nv, top);
     uint32_t thr = 0;   // the threshold key: every key > thr picked, then ties at thr
@@ -7602,10 +7811,16 @@ bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float 
     if (n % 32 != 0) q8 = Q8Out{};
     static const int ahead = !(std::getenv("HY4_RMS_AHEAD") && std::atoi(std::getenv("HY4_RMS_AHEAD")) == 0);   // (=0: as before)
     static const bool split = !(std::getenv("HY4_RMS_SPLIT") && std::getenv("HY4_RMS_SPLIT")[0] == '0');
+    static const bool rms_jmax = !(std::getenv("HY4_RMSA_JMAX") && std::atoi(std::getenv("HY4_RMSA_JMAX")) == 0);
     if (split && ahead && rows <= 32 && n <= kRmsPer * 256 && n >= 1024) {
         float* wsum = rms_wsum_buf(s);
         if (wsum != nullptr) {
-            rms_a_kernel<<<dim3(4, (unsigned) rows), 64, 0, s>>>(x, ldx, n, wsum);
+            if (rms_jmax && n == 1024)
+                rms_a_kernel<4><<<dim3(4, (unsigned) rows), 64, 0, s>>>(x, ldx, n, wsum);
+            else if (rms_jmax && n == 3072)
+                rms_a_kernel<12><<<dim3(4, (unsigned) rows), 64, 0, s>>>(x, ldx, n, wsum);
+            else
+                rms_a_kernel<kRmsPer><<<dim3(4, (unsigned) rows), 64, 0, s>>>(x, ldx, n, wsum);
             rms_b_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) rows), 256, 0, s>>>(x, ldx, n, w, eps, y, ldy,
                                                                                             wsum, q8);
             check("rmsnorm");
@@ -7673,6 +7888,27 @@ bool hc_pre(const float* x, int T, int hc, int E, const float* fn, const float* 
             if (wsum) {
                 if (hc == 4) {
                     const dim3 g4(16 / kFinSplitW, (unsigned) T);
+                    static const bool hc_fast = [] {
+                        const char* e = std::getenv("HY4_HC_A4_FAST");
+                        return e == nullptr || *e == '\0' || std::atoi(e) != 0;   // default on
+                    }();
+                    if (hc_fast && kFinSplitW == 1) {
+                        const dim3 gf(16, (unsigned) T);
+                        switch ((E + 511) / 512) {
+                            case 1: hc_fin_a4_fast_kernel<1><<<gf, 64, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                            case 2: hc_fin_a4_fast_kernel<2><<<gf, 64, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                            case 3: hc_fin_a4_fast_kernel<3><<<gf, 64, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                            case 4: hc_fin_a4_fast_kernel<4><<<gf, 64, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                            case 5: hc_fin_a4_fast_kernel<5><<<gf, 64, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                            case 6: hc_fin_a4_fast_kernel<6><<<gf, 64, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                            case 7: hc_fin_a4_fast_kernel<7><<<gf, 64, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                            default: hc_fin_a4_fast_kernel<8><<<gf, 64, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
+                        }
+                        hc_fin_b_kernel<<<dim3((unsigned) ((E + 255) / 256), (unsigned) T), 256, 0, s>>>(cur, E, wsum, norm_w,
+                                                                                                       norm_eps, q8);
+                        check("hc_pre");
+                        return q8.q != nullptr;
+                    }
                     const int nq = (E + 511) / 512;
                     switch (nq) {
                         case 1: hc_fin_a4_kernel<1><<<g4, 32 * kFinSplitW, 0, s>>>(x, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, wsum); break;
@@ -8611,7 +8847,17 @@ void fetch_copy(const FetchScratch& fs, size_t blob, int blocks, cudaStream_t s)
 bool moe_sum(const float* part, int T, int n_used, int n, const float* w, float* out, cudaStream_t s, Q8Out q8) {
     if (T <= 0) return false;
     if (n % 32 != 0) q8 = Q8Out{};
-    moe_sum_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) std::min(T, 65535)), 256, 0, s>>>(
+    static const bool moe16 = [] {
+        const char* e = std::getenv("HY4_MOE_SUM16");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }();
+    if (n_used == 16 && moe16) {
+        moe_sum_kernel<true><<<dim3((unsigned) ((n + 255) / 256), (unsigned) std::min(T, 65535)), 256, 0, s>>>(
+            part, T, n_used, n, w, out, 16, q8);
+        check("moe_sum");
+        return q8.q != nullptr;
+    }
+    moe_sum_kernel<false><<<dim3((unsigned) ((n + 255) / 256), (unsigned) std::min(T, 65535)), 256, 0, s>>>(
         part, T, n_used, n, w, out, 16, q8);
     check("moe_sum");
     return q8.q != nullptr;
@@ -8766,7 +9012,12 @@ void ix_reduce(const float* S, size_t ldS, const float* wt, int T, int heads, co
 }
 void ix_select(const float* score, size_t ld, int T, const int* pos, int kpool, int top, int* keys, int ldk, int* nk,
                cudaStream_t s) {
-    ix_select_kernel<<<T, 1024, 0, s>>>(score, ld, pos, kpool, top, keys, ldk, nk);
+    static const bool ixf = [] {
+        const char* e = std::getenv("HY4_IXSEL_FAST");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;   // default on: kernel A/B -63% on ix_select (bit-exact)
+    }();
+    if (ixf) ix_select_kernel<true><<<T, 1024, 0, s>>>(score, ld, pos, kpool, top, keys, ldk, nk);
+    else ix_select_kernel<false><<<T, 1024, 0, s>>>(score, ld, pos, kpool, top, keys, ldk, nk);
     check("ix_select");
 }
 void ix_pack(const int* keys, int ldk, int T, const int* pos, int kpool, int top, uint16_t* wire, int ldw,
