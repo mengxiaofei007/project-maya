@@ -773,3 +773,67 @@ New / updated tools in workspace `bench/`: `host-root.sh`, hardened `ktrace.py`,
 `ab_test.py`, `cyclic_ab.py`, `compare_cyclic.py`, `cmp_pairs.py`, `kprofile.py`,
 `fast_sweep.py`, `verify_bitexact.py`, `run-bench-bin.sh`, `r18-notes.md`, and patch
 snapshot `gfx90a-hy41-perf.patch` (regenerated against `a47693d`).
+
+## Round 19: software-pipelined `set_tc` gate/up load path (macro 2K +2.14%, 8K +3.95%, bit-exact)
+
+Baseline is round-18 local branch HEAD `52179ae9`. Round 19 targets a clean, low-noise macro
+metric first and keeps all default changes bit-exact.
+
+Kept change (default ON, `DS4_TC_PIPE=0` restores round-18 behaviour):
+
+- **Software-pipelined global loads in wave64 `set_tc_kernel` `gate_up` path**
+  (`run_pipe` lambda in `src/ds4/ds4_iq.cu`, `SetArgs::tc_pipe` default `1`, env
+  `DS4_TC_PIPE=0` off). In the original loop, a `kb` chunk's global loads (`ld2` weight
+  words, `__ldg` F16 codebook gathers, `a.xh` `uint4` activations) only start after the
+  second `__syncthreads()` of the previous chunk and finish before the first barrier of
+  this one, so memory latency is exposed serially every chunk. `run_pipe` instead:
+  - issues `load_bundle(kb + 1, nxt)` **right after the first `__syncthreads()` and before
+    the current chunk's MFMA loop**, hiding next chunk's global load latency behind the
+    current chunk's MFMA compute;
+  - unpacks/writes LDS swizzled `wg/wu/x` tiles at the same place before the first
+    barrier, keeping the exact same LDS values, swizzle offsets and `kk`/`q`/`j` MFMA
+    order (every output element's accumulation chain is unchanged -> **bit-exact**).
+  - Scope: `fast_iq2` (`IQ2_XXS` / `IQ3_XXS`), `GATE_UP && TWO`, `a.xh_vec`. Everything else
+    (`down` sets, other quant types, non-vector activations, `EPI` split modes) executes the
+    original loop verbatim in `run_orig`. No occupancy or spill cost: RM=2 VGPR 107/109 ->
+    110/112 (still 2 blocks/CU, LDS 16,896 B unchanged, 0 spills); RM=1 VGPR 72/74 -> 76/78.
+
+Measured on the final default binary vs `DS4_TC_PIPE=0` on the **same binary**
+(eliminates cross-binary code-layout shifts; bit-exact verified: 3 x 64-token greedy
+answers identical between `DS4_TC_PIPE=0` and `1`, 12K needle `ZEBRA-4821` PASS, all 12
+macro `--bench` runs 71% draft acceptance, `project-maya.service` left stopped):
+
+Kernel-trace prompt phases (2 pairs `r19pipe-off-p0/p1` vs `r19pipe-on-p0/p1`, same binary):
+- Prompt8k `set_tc` family: **1216.92 / 1216.75 ms** -> **1111.27 / 1116.20 ms**
+  (mean **-8.5%**, ~103 ms saved per 8K read; launch counts identical).
+- Prompt8k total kernel sum: mean **3.979 s -> 3.867 s** (-2.83%).
+- Prompt2k `set_tc` family: mean **578.1 ms -> 567.7 ms** (-1.8%).
+
+Macro `maya.py --bench` untraced, same binary, interleaved ABBA x 3 (`DS4_TC_PIPE=0` vs `1`,
+tags `pmac-v*-1..12`, isolated stock 249 `HY4_LT_STORE` per run):
+
+| metric | `DS4_TC_PIPE=0` (6 runs) | `DS4_TC_PIPE=1` default (6 runs) | change |
+|---|---:|---:|---:|
+| 2K prompt median tok/s mean | **1492.0** (`1486–1500`) | **1524.0** (`1508–1532`) | **+32.0 (+2.14%)**, min(ON) > max(OFF) |
+| 8K prompt median tok/s mean | **1831.0** (`1825–1838`) | **1903.17** (`1896–1913`) | **+72.17 (+3.95%)**, min(ON) > max(OFF) |
+| Decode aggregate `768/sum(256/t)` mean | 108.36 (non-lowest-5 mean 110.13) | 112.90 (non-lowest-5 mean 113.55) | noisy; decode variance large (see below) |
+| Draft acceptance | 71% all 6 | 71% all 6 | unchanged |
+
+Raw decode aggregates per run (`v0` then `v1` interleaved `0,1,1,0,0,1,1,0,0,1,1,0`):
+Decode aggregates per run in run order (`v0` = `DS4_TC_PIPE=0` runs 1,4,5,8,9,12; `v1` = `DS4_TC_PIPE=1`
+runs 2,3,6,7,10,11): `v0` = `[99.54, 106.17, 113.10, 110.80, 110.59, 109.97]`, `v1` =
+`[112.88, 109.66, 114.04, 113.61, 113.74, 113.47]` (per-run raw records in workspace
+`bench/pipe-macro.json`).
+Decode has occasional ~100 tok/s answer dips (single-answer spread ~90–145 tok/s) and is not
+as cleanly separated as prompt; the 2K and 8K prompt gains are complete-separation clean.
+
+Methodology lessons for future macro rounds:
+- `maya.py --bench` decode medians/aggregates fluctuate ~±3% across runs (occasional answer-1
+  dip to ~100–109 tok/s; answers span ~90–145 tok/s). A 1–2% change cannot be established by
+  one or two cross-binary ABBA pairs.
+- **Use same-binary env A/B for macro proof** (`ENV=0` vs `ENV=1` on one binary) to eliminate
+  cross-binary instruction-layout shifts (which move `mv_rows`/`set_tc` family timings by
+  several percent even with identical kernel source). Use untraced prompt kernel-trace A/B
+  for clean `set_tc` verification (~1% noise). Isolated single-kernel microbenchmarks do not
+  reproduce multi-stream decode overlap behaviour (grouped experts ran ~3x slower in an
+  isolated tight loop than in production overlap).

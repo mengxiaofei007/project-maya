@@ -2018,6 +2018,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
         for (int t = tid; t < BR; t += kThreads) src[t] = t < nr ? (GATE_UP ? a.idx[r0 + t] : r0 + t) : -1;
         __syncthreads();
     }
+    auto run_orig = [&]() {
     mf_f4 fg[Q][2], fu[Q][2];
 #pragma unroll
     for (int q = 0; q < Q; ++q)
@@ -2161,6 +2162,181 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
             }
         }
     }
+    };
+    auto run_pipe = [&]() {
+    struct Bundle {
+        uint32_t q0a, q0b, q1a, q1b, aux0, aux1;   // raw code words (for IQ2: q0a=a0, q0b=a1; IQ3: w0,w1,aux)
+        uint16_t rd0, rd1;                          // scale half bits
+        uint4 grid0[2], grid1[2];                   // pre-fetched codebook entries (2 per row for IQ3, 1 used for IQ2)
+        uint4 xv[RM > 0 ? RM : 1];                  // prefetched xh uint4 for x staging (sr >= 0)
+    };
+    // For IQ2 only need 1 uint4 grid per m; allocate 2 for simplicity and only touch used ones via helper
+    auto load_bundle = [&](int kb, Bundle& B) {
+        const bool has_k = kb * 32 < K;
+        #pragma unroll
+        for (int m = 0; m < (TWO ? 2 : 1); ++m) {
+            uint32_t qa=0, qb=0, aux=0; uint16_t rd=0; uint4 gr0=make_uint4(0,0,0,0), gr1=gr0;
+            if (c0 + tr < Nout) {
+                const uint8_t* row = blob + a.tr[GATE_UP ? m : 2] + (size_t) (c0 + tr) * rb;
+                const uint8_t* blk = row + (size_t) (kb >> 3) * Ty<T>::B;
+                if constexpr (kFastIq3) {
+                    const uint8_t* qs = blk + 2; const int ib3 = kb & 7;
+                    aux = ld2(qs + 64 + 4 * ib3);
+                    qa = ld2(qs + 8 * ib3); qb = ld2(qs + 8 * ib3 + 4);
+                    rd = *(const uint16_t*) blk;
+                    gr0 = __ldg(g_iq3xxs_half + qs[8 * ib3 + 2 * tq]);
+                    gr1 = __ldg(g_iq3xxs_half + qs[8 * ib3 + 2 * tq + 1]);
+                } else {
+                    const uint8_t* q = blk + 2 + 8 * (kb & 7);
+                    qa = ld2(q); qb = ld2(q + 4); rd = *(const uint16_t*) blk;
+                    gr0 = __ldg(g_iq2xxs_half + q[tq]);
+                }
+            }
+            if (m == 0) { B.q0a=qa; B.q0b=qb; B.aux0=aux; B.rd0=rd; B.grid0[0]=gr0; B.grid0[1]=gr1; }
+            else { B.q1a=qa; B.q1b=qb; B.aux1=aux; B.rd1=rd; B.grid1[0]=gr0; B.grid1[1]=gr1; }
+        }
+        #pragma unroll
+        for (int qb_i = 0; qb_i < RM; ++qb_i) {
+            B.xv[qb_i] = make_uint4(0,0,0,0);
+            if (has_k) {
+                int xr = qb_i * BM + tr;
+                int sr = RM == 1 ? (tr < nr ? (GATE_UP ? a.idx[r0 + tr] : r0 + tr) : -1) : src[xr];
+                if (sr >= 0) B.xv[qb_i] = *reinterpret_cast<const uint4*>(a.xh + (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8);
+            }
+        }
+    };
+    auto write_lands = [&](const Bundle& B, int kb) {
+        #pragma unroll
+        for (int m = 0; m < (TWO ? 2 : 1); ++m) {
+            __half* dst = m == 0 ? &Tl.wg[tr][0] : &Tl.wu[tr][0];
+            union { uint4 v; __half h[8]; } u;
+            if (c0 + tr < Nout) {
+                const uint32_t a0 = m==0 ? B.q0a : B.q1a, a1 = m==0 ? B.q0b : B.q1b;
+                if constexpr (kFastIq3) {
+                    const uint32_t aux = m==0 ? B.aux0 : B.aux1;
+                }
+                // Use exact original decode expressions on prefetched values to guarantee identical bits:
+                if constexpr (kFastIq3) {
+                    const uint32_t aux = m==0 ? B.aux0 : B.aux1;
+                    // need w0,w1 not qa/qb raw bytes? For IQ3 ld2(qs+8*ib) returned 4 bytes = w0! ld2(qs+8*ib+4) = w1 -> qa is w0 (32-bit) and qb is w1 (32-bit)!
+                    const uint32_t v = (aux >> (7 * tq)) & 127u, sg = v | ((__popc(v) & 1u) << 7);
+                    const float hd = __half2float(__ushort_as_half(m==0 ? B.rd0 : B.rd1));
+                    const __half2 dl2 = __float2half2_rn(hd * (float) (2 * (int) (aux >> 28) + 1) * 0.25f);
+                    const uint4 g0 = B.grid0[0], g1 = m==0 ? B.grid0[1] : B.grid1[1];
+                    const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&g0.x), dl2);
+                    const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&g0.y), dl2);
+                    const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&g1.x), dl2);
+                    const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&g1.y), dl2);
+                    u.v = make_uint4((*reinterpret_cast<const uint32_t*>(&h0)) ^ (((sg & 0x01u) << 15) | ((sg & 0x02u) << 30)),
+                                     (*reinterpret_cast<const uint32_t*>(&h1)) ^ (((sg & 0x04u) << 13) | ((sg & 0x08u) << 28)),
+                                     (*reinterpret_cast<const uint32_t*>(&h2)) ^ (((sg & 0x10u) << 11) | ((sg & 0x20u) << 26)),
+                                     (*reinterpret_cast<const uint32_t*>(&h3)) ^ (((sg & 0x40u) << 9)  | ((sg & 0x80u) << 24)));
+                } else {
+                    // IQ2: qa = a0 (ld2(q)), qb = a1 (ld2(q+4)); grid entry index was q[tq] = byte tq of qa? q[0..3] bytes of a0!
+                    const uint32_t a1v = a1;
+                    const uint32_t v = (a1v >> (7 * tq)) & 127u, sg = v | ((__popc(v) & 1u) << 7);
+                    const uint4 g0 = B.grid0[0];
+                    const float hd = __half2float(__ushort_as_half(m==0 ? B.rd0 : B.rd1));
+                    const __half2 dl2 = __float2half2_rn(hd * (float) (2 * (int) (a1v >> 28) + 1) * 0.125f);
+                    const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&g0.x), dl2);
+                    const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&g0.y), dl2);
+                    const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&g0.z), dl2);
+                    const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&g0.w), dl2);
+                    u.v = make_uint4((*reinterpret_cast<const uint32_t*>(&h0)) ^ (((sg & 0x01u) << 15) | ((sg & 0x02u) << 30)),
+                                     (*reinterpret_cast<const uint32_t*>(&h1)) ^ (((sg & 0x04u) << 13) | ((sg & 0x08u) << 28)),
+                                     (*reinterpret_cast<const uint32_t*>(&h2)) ^ (((sg & 0x10u) << 11) | ((sg & 0x20u) << 26)),
+                                     (*reinterpret_cast<const uint32_t*>(&h3)) ^ (((sg & 0x40u) << 9)  | ((sg & 0x80u) << 24)));
+                }
+            } else u.v = make_uint4(0u,0u,0u,0u);
+            const int sw = (tr >> 1) & 7;
+            const int c0w = (2 * tq) ^ sw, c1w = (2 * tq + 1) ^ sw;
+            *reinterpret_cast<uint2*>(dst + 4 * c0w) = make_uint2(u.v.x, u.v.y);
+            *reinterpret_cast<uint2*>(dst + 4 * c1w) = make_uint2(u.v.z, u.v.w);
+        }
+        #pragma unroll
+        for (int qb = 0; qb < RM; ++qb) {
+            if (qb >= nrm) break;
+            const int xr = qb * BM + tr;
+            const int sw = (xr >> 1) & 7;
+            __half* xrow = &Tl.x[xr][0];
+            const uint4 v = B.xv[qb];
+            *reinterpret_cast<uint2*>(xrow + 4 * ((2 * tq) ^ sw)) = make_uint2(v.x, v.y);
+            *reinterpret_cast<uint2*>(xrow + 4 * ((2 * tq + 1) ^ sw)) = make_uint2(v.z, v.w);
+        }
+    };
+
+    Bundle cur;
+    load_bundle(0, cur);
+    const int nkb = K / 32;
+    mf_f4 fg[Q][2], fu[Q][2];
+#pragma unroll
+    for (int q = 0; q < Q; ++q)
+        for (int j = 0; j < 2; ++j)
+            for (int i = 0; i < 4; ++i) fg[q][j][i] = fu[q][j][i] = 0.0f;
+    for (int kb = 0; kb < nkb; ++kb) {
+        write_lands(cur, kb);
+        __syncthreads();
+        Bundle nxt;
+        if (kb + 1 < nkb) load_bundle(kb + 1, nxt);
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+#pragma unroll
+            for (int q = 0; q < Q; ++q) {
+                if ((q >> 1) >= nrm || q * 32 + wm_ * 16 >= nr) continue;
+                const int ch = (kk >> 2) + g;
+                const int rowA = q * 32 + wm_ * 16 + l16;
+                union { uint2 u; mf_h4 h; } la;
+                la.u = *reinterpret_cast<const uint2*>(&Tl.x[rowA][4 * (ch ^ ((rowA >> 1) & 7))]);
+                mf_h4 av = la.h;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int rowB = (wn + j) * 16 + l16;
+                    union { uint2 u; mf_h4 h; } lb;
+                    lb.u = *reinterpret_cast<const uint2*>(&Tl.wg[rowB][4 * (ch ^ ((rowB >> 1) & 7))]);
+                    mf_h4 bv = lb.h;
+                    fg[q][j] = __builtin_amdgcn_mfma_f32_16x16x16f16(av, bv, fg[q][j], 0, 0, 0);
+                    if (TWO) {
+                        lb.u = *reinterpret_cast<const uint2*>(&Tl.wu[rowB][4 * (ch ^ ((rowB >> 1) & 7))]);
+                        bv = lb.h;
+                        fu[q][j] = __builtin_amdgcn_mfma_f32_16x16x16f16(av, bv, fu[q][j], 0, 0, 0);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        cur = nxt;
+    }
+    // MFMA D layout: lane l holds row 4 g + i, column l16 of its 16 x 16 tile
+#pragma unroll
+    for (int q = 0; q < Q; ++q) {
+        if ((q >> 1) >= nrm || q * 32 + wm_ * 16 >= nr) continue;
+        const int r = q * 32 + wm_ * 16 + 4 * g;
+        const int cb = c0 + wn * 16 + l16;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (r + i >= nr) continue;
+                const int c = cb + j * 16;
+                if (c >= Nout) continue;
+                const size_t lr = (size_t) (r0 + r + i);
+                const float v = fg[q][j][i];
+                if constexpr (!GATE_UP) a.y[lr * a.ldo + c] = v;
+                else if constexpr (TWO)
+                    a.h[lr * a.ldo + c] =
+                        __half_as_ushort(__float2half_rn(act_out<EPI>(v, fu[q][j][i], a.limit)));
+                else if constexpr (EPI == 2) a.graw[lr * a.n_ff + c] = v;
+                else
+                    a.h[lr * a.ldo + c] =
+                        __half_as_ushort(__float2half_rn(act_split(a.graw[lr * a.n_ff + c], v, a.limit, a.act)));
+            }
+        }
+    }
+    };
+    if constexpr (fast_iq2 && GATE_UP && TWO) {
+        if (a.tc_pipe != 0 && a.xh_vec) { run_pipe(); return; }
+    }
+    run_orig();
 #else
 #if defined(MAYA_USE_HIP)
     namespace wm = rocwmma;
@@ -4697,6 +4873,11 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 #endif
         SetArgs b = a;   // (gate / up: FP16 rows when the caller gave them - set_gate_up's x16)
         b.xh_vec = b.xh != nullptr && ((uintptr_t) b.xh & 15) == 0 && (b.ldx & 7) == 0 ? 1 : 0;
+        static const int tc_pipe_env = [] {
+            const char* e = std::getenv("DS4_TC_PIPE");
+            return e != nullptr && *e != '\0' ? std::atoi(e) : 1;   // default on: pipelined gate/up load (bit-exact)
+        }();
+        b.tc_pipe = tc_pipe_env != 0 ? 1 : 0;
         // Request max shared-memory carveout (96 KB on Volta sm_70) once per device for both RM=1 and RM=2
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         static std::atomic<uint64_t> carved_mask{0};
