@@ -591,3 +591,36 @@ the end) retrieved `4821` / `ZEBRA-4821`.  `/opt/project-maya/build-hip/maya-hy4
 - `include/maya/kernels/lane_xor.hpp`
 - `src/ds4/ds4_iq.cu`
 - `src/hy4/hy4_kernels.cu`
+
+## Round 15: kernel-trace A/B methodology and dynamic RM=2 set_tc tiles (`8a7b809a`)
+
+Round 15 switched the primary comparison metric from macro tok/s to per-kernel rocprofv3
+kernel-trace A/B on a fixed, greedy, non-drafted workload (`bench/ktrace.py` + `ksum.py` in
+the workspace, with launch-structure-mismatch warnings and automatic retry of intermittently
+truncated traces).
+
+Kept (`8a7b809a`):
+
+1. **RM=2 set_tc tiles, gated on the chunk's average rows per expert.** With the round-12
+   swizzled kLdTile=32 tiles, RM=2 measures -15.6% set_tc kernel time and +2.9% bench on the
+   8K read (~256 rows/expert) but -11.6% bench on the 2K read (64 rows/expert, where RM=1's
+   64-row tile is exactly full). `launch_set` now requires avg_rows > 100 for RM>1: the 2K
+   read stays RM=1, the 8K read takes RM=2. The earlier RM=2 rejections predate the tile
+   redesign and are obsolete. Bench (3 runs): decode median 114.8/114.5/113.0, 2K
+   1507/1504/1511, 8K **1828/1800/1833** (+2.8% over round 14), 71% drafts, 12K needle PASS.
+2. `MAYA_IQ_MV_RW2=1` (selective R=2 for single-wave mv_rows shapes): +1.2%/+4.5% decode
+   (worse) in paired kernel traces; default off, kept as a documented knob.
+
+Retested at kernel level and rejected (do not repeat): `DS4_IQ_TC_RM=4`, `HY4_ATTN_WIN_WMMA=1`
+(attn_wmma 99 -> 821 ms), `HY4_ATTN_HB=32` (430.9 vs 351.7 ms), `HY4_FAT_ROWS=512`,
+`MAYA_IQ_MV_ROWS=4` (+11.5%), `MAYA_IQ_MV_RW=0`; new experiments that measured neutral and
+were reverted: SH_X whole-block early exit + C64 two-chunk staging in `mv_rows_kernel`, and
+the 2A register pipeline in `set_tc_kernel` (VGPR 68 unchanged, no occupancy loss, no gain).
+
+Measurement notes for the next round: single kernel-group traces carry 4-8% noise (the
+round-14 EH/EX +-0.35% verdicts are inside it - they need >=2 adjacent A/B pairs); trace
+Grid_Size_X is thread count; PDL does not exist on HIP builds (`pdl_wait/pdl_trigger` compile
+to nothing), and trivial kernels have a ~4.6-5.1 us fixed floor, so launch-count reduction
+(fusion) is the only real recovery for the decode tail. Full profile, expert analyses and the
+candidate list (HC cross-half fusion ~0.26 s, qcat F16 end-to-end ~0.08 s, ix_score_tiled
+barrier rework, F2/F3/F4 fusion pack) are in the workspace `bench/r15-analysis.md`.
