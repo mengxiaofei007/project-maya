@@ -690,6 +690,31 @@ __device__ __forceinline__ void decode_q6k_u6(const uint8_t* __restrict__ row, i
     s.d = h2f(b + 208);
 }
 
+// The unpack/scale half of decode_q6k_u6 for a chunk whose 18 raw words were prefetched into lw / hw (r17: the
+// loads are issued a chunk ahead, their latency hidden behind the previous chunk's dot - the same values, the
+// same bits).
+__device__ __forceinline__ void decode_q6k_u6_pre(const uint8_t* __restrict__ row, int kb,
+                                                  const uint32_t* __restrict__ lw, const uint32_t* __restrict__ hw,
+                                                  Sub& s) {
+    const int ib = kb & 7;
+    const uint8_t* b = row + (size_t) (kb >> 3) * Ty<kQ6_K>::B;
+    const int hf = ib >> 2, qt = ib & 3;
+    const uint32_t sh = 8u * (uint32_t) ((uintptr_t) (b + 64 * hf + 32 * (qt & 1)) & 3u);
+    const uint32_t lsh = (uint32_t) (4 * (qt >> 1));
+    const uint32_t hsh = (uint32_t) (2 * qt);
+    auto unpack4 = [&](uint32_t w0, uint32_t w1, uint32_t h0, uint32_t h1) -> int {
+        const uint32_t lo = (__funnelshift_r(w0, w1, sh) >> lsh) & 0x0f0f0f0fu;
+        const uint32_t hi = ((__funnelshift_r(h0, h1, sh) >> hsh) & 0x03030303u) << 4;
+        return (int) (lo | hi);
+    };
+#pragma unroll
+    for (int t = 0; t < 8; ++t) s.q[t] = unpack4(lw[t], lw[t + 1], hw[t], hw[t + 1]);
+    const int8_t* sc = (const int8_t*) (b + 192 + 8 * hf + 2 * qt);
+    s.s0 = sc[0];
+    s.s1 = sc[1];
+    s.d = h2f(b + 208);
+}
+
 __device__ __forceinline__ int q6k_neg32_sum16(const int4& x) {
     int s = __dp4a(0x01010101, x.x, 0);
     s = __dp4a(0x01010101, x.y, s);
@@ -2584,6 +2609,9 @@ __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? MV
         __shared__ float s_xd[NC][32];
         __shared__ int s_nlo[NC][32];
         __shared__ int s_nhi[NC][32];
+        // (r17: the next chunk's 18 raw weight words are fetched right after the barrier, their latency hidden
+        //  behind this chunk's dot; the decode then unpacks from registers - the same loads, the same bits)
+        uint32_t lw[9], hw[9];
         for (int kb0 = 0; kb0 < nsb; kb0 += 32) {
             const int kb = kb0 + lane;
             if (kb0 > 0) __syncthreads();
@@ -2600,9 +2628,47 @@ __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? MV
             if (kb < nsb) {
 #pragma unroll
                 for (int r = 0; r < R; ++r)
-                    if (r < nr) decode_q6k_u6(b.w + (size_t) (row0 + r) * b.ld, kb, sr[r]);
+                    if (r < nr) {
+                        if constexpr (R == 1 && NC == 1) {
+                            if (kb0 == 0) decode_q6k_u6(b.w + (size_t) (row0 + r) * b.ld, kb, sr[r]);
+                            else decode_q6k_u6_pre(b.w + (size_t) (row0 + r) * b.ld, kb, lw, hw, sr[r]);
+                        } else
+                            decode_q6k_u6(b.w + (size_t) (row0 + r) * b.ld, kb, sr[r]);
+                    }
             }
             __syncthreads();
+            if constexpr (R == 1 && NC == 1) {
+                const int kn = kb + 32;
+                if (kn < nsb && nr > 0) {
+                    const uint8_t* bn = b.w + (size_t) row0 * b.ld + (size_t) (kn >> 3) * Ty<kQ6_K>::B;
+                    const int hfn = (kn & 7) >> 2, qtn = kn & 3;
+                    const uint8_t* ql = bn + 64 * hfn + 32 * (qtn & 1);
+                    const uint8_t* qh = bn + 128 + 32 * hfn;
+                    const uint32_t* la = (const uint32_t*) (ql - ((uintptr_t) ql & 3u));
+                    const uint32_t* ha = (const uint32_t*) (qh - ((uintptr_t) qh & 3u));
+                    using u4_a4 = uint32_t __attribute__((ext_vector_type(4), aligned(4)));
+                    const u4_a4 l0 = ((const u4_a4*) la)[0], l1 = ((const u4_a4*) la)[1];
+                    const u4_a4 h0 = ((const u4_a4*) ha)[0], h1 = ((const u4_a4*) ha)[1];
+                    lw[0] = l0.x;
+                    lw[1] = l0.y;
+                    lw[2] = l0.z;
+                    lw[3] = l0.w;
+                    lw[4] = l1.x;
+                    lw[5] = l1.y;
+                    lw[6] = l1.z;
+                    lw[7] = l1.w;
+                    lw[8] = la[8];
+                    hw[0] = h0.x;
+                    hw[1] = h0.y;
+                    hw[2] = h0.z;
+                    hw[3] = h0.w;
+                    hw[4] = h1.x;
+                    hw[5] = h1.y;
+                    hw[6] = h1.z;
+                    hw[7] = h1.w;
+                    hw[8] = ha[8];
+                }
+            }
             if (kb < nsb && nr > 0) {
 #pragma unroll
                 for (int c = 0; c < NC; ++c)
