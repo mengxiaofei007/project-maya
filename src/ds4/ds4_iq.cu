@@ -1920,423 +1920,20 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
     }
 }
 
-#if !defined(MAYA_USE_HIP) || MAYA_HAS_WMMA || defined(MAYA_HIP_WAVE64)
-// the same on the tensor cores (sm_70+; AMD: RDNA 3 / 4's, rocWMMA; wave64 CDNA's, MFMA 16x16x16 f16): 8 warps each
-// 16 rows x 32 outputs, the tiles F16 in shared memory.  RM > 1: a block takes RM x 64 rows (each warp RM x 16),
-// every weight tile decoded once for all of them - an expert's weights decoded once per 64 * RM of its rows, not
-// once per 64 (the decode is most of the tile's work); each output's sums in the same order (the same MMAs over the
-// same K steps): the same bits
+#if !defined(MAYA_USE_HIP) || MAYA_HAS_WMMA
+// the same on the tensor cores (sm_70+; AMD: RDNA 3 / 4's, rocWMMA): 8 warps each 16 rows x 32 outputs, the tiles
+// F16 in shared memory.  RM > 1: a block takes RM x 64 rows (each warp RM x 16), every weight tile decoded once for
+// all of them - an expert's weights decoded once per 64 * RM of its rows, not once per 64 (the decode is most of the
+// tile's work); each output's sums in the same order (the same MMAs over the same K steps): the same bits
 constexpr int kLdT = 40;
-// CDNA wave64: F16-converted iq2xxs_grid / iq3xxs_grid in read-only global memory, loaded via __ldg in the MFMA
-// prompt expert tiles.  Keeping the grid out of shared memory frees 4 KB LDS per block (15.6 KB, headroom for 4
-// blocks/CU on MI210's 64 KB LDS).
-#if defined(MAYA_HIP_WAVE64)
-__device__ uint4 g_iq2xxs_half[256];
-__device__ uint4 g_iq3xxs_half[256];
-static void init_fast_grids() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        uint4 h[256];
-        const uint64_t* g = (const uint64_t*) iq2xxs_grid;
-        for (int i = 0; i < 256; ++i) {
-            const uint8_t* p = (const uint8_t*) &g[i];
-            __half2 a = __floats2half2_rn((float) p[0], (float) p[1]);
-            __half2 b = __floats2half2_rn((float) p[2], (float) p[3]);
-            __half2 c = __floats2half2_rn((float) p[4], (float) p[5]);
-            __half2 d = __floats2half2_rn((float) p[6], (float) p[7]);
-            h[i].x = *reinterpret_cast<const uint32_t*>(&a);
-            h[i].y = *reinterpret_cast<const uint32_t*>(&b);
-            h[i].z = *reinterpret_cast<const uint32_t*>(&c);
-            h[i].w = *reinterpret_cast<const uint32_t*>(&d);
-        }
-        (void) cudaMemcpyToSymbol(g_iq2xxs_half, h, sizeof(h));
-        const uint32_t* g3 = (const uint32_t*) iq3xxs_grid;
-        for (int i = 0; i < 256; ++i) {
-            const uint8_t* p = (const uint8_t*) &g3[i];
-            __half2 a = __floats2half2_rn((float) p[0], (float) p[1]);
-            __half2 b = __floats2half2_rn((float) p[2], (float) p[3]);
-            h[i].x = *reinterpret_cast<const uint32_t*>(&a);
-            h[i].y = *reinterpret_cast<const uint32_t*>(&b);
-            h[i].z = h[i].w = 0;
-        }
-        (void) cudaMemcpyToSymbol(g_iq3xxs_half, h, sizeof(h));
-    });
-}
-#endif
 template <int T, bool GATE_UP, int EPI = 0, int RM = 1>
 __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     pdl_wait();
     pdl_trigger();
-#if defined(MAYA_USE_HIP) && !DS4_ROCWMMA && !defined(MAYA_HIP_WAVE64)
-    __builtin_trap();   // (a device pass for a card without WMMA/MFMA: never launched there - tc_ok)
+#if defined(MAYA_USE_HIP) && !DS4_ROCWMMA
+    __builtin_trap();   // (a device pass for a card without WMMA: never launched there - tc_ok)
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     __trap();   // (Pascal: no WMMA, never launched there either - tc_ok)
-#else
-#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_WAVE64)
-    // Wave64 CDNA (gfx90a and family): 256 threads = 4 wavefronts; each wavefront computes 2 row groups of 16 (2 * RM
-    // over the block's RM x 64 rows) x 2 column tiles of 16, the same 64 x 64 (RM x 64) tile as the rocWMMA path.
-    // The tiles are staged as F16 exactly as there; MFMA takes A[row l16][k 4 g + i] and B[k 4 g + i][col l16], its
-    // accumulator D[row 4 g + i][col l16] written straight out (no staging tile).
-    using mf_h4 = _Float16 __attribute__((ext_vector_type(4)));
-    using mf_f4 = float __attribute__((ext_vector_type(4)));
-    constexpr bool TWO = GATE_UP && kBoth<EPI>;
-    // CDNA wave64: use the F16-converted grids (as the CUDA kFastIq2 path), then the inner loop is four __hmul2 +
-    // sign-bit XORs instead of 8 float grid loads, multiplies, sign selects and cvts.
-    constexpr bool kFastIq2 = (T == kIQ2_XXS);
-    constexpr bool kFastIq3 = (T == kIQ3_XXS);
-    constexpr bool fast_iq2 = kFastIq2 || kFastIq3;
-    constexpr int BR = BM * RM;
-    constexpr int Q = 2 * RM;   // 16-row groups per wavefront (2 per 64-row block)
-    constexpr int kLdTile = 32;   // halves a row: 8 x 8-byte chunks, XOR-swizzled by row (5 blocks/CU on MI210)
-    struct Tiles {
-        __half x[BR][kLdTile], wg[BN][kLdTile], wu[TWO ? BN : 1][kLdTile];
-    };
-    __shared__ __align__(32) unsigned char smem[sizeof(Tiles)];
-    __shared__ __align__(16) uint32_t tab[fast_iq2 ? 1 : (Ty<T>::TAB > 0 ? Ty<T>::TAB : 1)];
-    __shared__ int src[RM == 1 ? 1 : BR];
-    Tiles& Tl = *reinterpret_cast<Tiles*>(smem);
-    const int e = blockIdx.z;
-    const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
-    const int r0 = lo + blockIdx.x * BR;
-    if (r0 >= hi || hi - lo <= a.skip_le) return;
-    if (a.skip_ge > 0 && hi - lo >= a.skip_ge) return;
-    if constexpr (!fast_iq2) {
-        load_tab<T>(tab);
-    }
-    const int nr = min(BR, hi - r0);
-    const int nrm = (nr + BM - 1) / BM;
-    const int c0 = blockIdx.y * BN;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
-    const int K = GATE_UP ? a.n_embd : a.n_ff;
-    const size_t rb = row_bytes_t<T>(K);
-    const int tid = (int) threadIdx.x, wf = tid >> 6, lane = tid & 63;
-    const int l16 = lane & 15, g = lane >> 4;
-    const int wm_ = wf >> 1, wn = (wf & 1) * 2;
-    const int tr = tid >> 2, tq = tid & 3;
-    const int Nout = GATE_UP ? a.n_ff : a.n_embd;
-    if constexpr (RM > 1) {
-        for (int t = tid; t < BR; t += kThreads) src[t] = t < nr ? (GATE_UP ? a.idx[r0 + t] : r0 + t) : -1;
-        __syncthreads();
-    }
-    auto run_orig = [&]() {
-    mf_f4 fg[Q][2], fu[Q][2];
-#pragma unroll
-    for (int q = 0; q < Q; ++q)
-        for (int j = 0; j < 2; ++j)
-            for (int i = 0; i < 4; ++i) fg[q][j][i] = fu[q][j][i] = 0.0f;
-    for (int kb = 0; kb < K / 32; ++kb) {
-        for (int m = 0; m < (TWO ? 2 : 1); ++m) {
-            __half* dst = m == 0 ? &Tl.wg[tr][0] : &Tl.wu[tr][0];
-            union {
-                uint4 v;
-                __half h[8];
-            } u;
-            if (c0 + tr < Nout) {
-                const uint8_t* row = blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2] + (size_t) (c0 + tr) * rb;
-                if constexpr (fast_iq2) {
-                    if constexpr (kFastIq3) {
-                        const uint8_t* blk = row + (size_t) (kb >> 3) * Ty<T>::B;
-                        const uint8_t* qs = blk + 2;
-                        const int ib3 = kb & 7;
-                        const uint32_t aux = ld2(qs + 64 + 4 * ib3);
-                        const uint32_t v = (aux >> (7 * tq)) & 127u, sg = v | ((__popc(v) & 1u) << 7);
-                        const __half2 dl2 = __float2half2_rn(h2f(blk) * (float) (2 * (int) (aux >> 28) + 1) * 0.25f);
-                        const uint4 g0 = __ldg(g_iq3xxs_half + qs[8 * ib3 + 2 * tq]);
-                        const uint4 g1 = __ldg(g_iq3xxs_half + qs[8 * ib3 + 2 * tq + 1]);
-                        const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&g0.x), dl2);
-                        const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&g0.y), dl2);
-                        const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&g1.x), dl2);
-                        const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&g1.y), dl2);
-                        u.v = make_uint4(
-                            (*reinterpret_cast<const uint32_t*>(&h0)) ^ (((sg & 0x01u) << 15) | ((sg & 0x02u) << 30)),
-                            (*reinterpret_cast<const uint32_t*>(&h1)) ^ (((sg & 0x04u) << 13) | ((sg & 0x08u) << 28)),
-                            (*reinterpret_cast<const uint32_t*>(&h2)) ^ (((sg & 0x10u) << 11) | ((sg & 0x20u) << 26)),
-                            (*reinterpret_cast<const uint32_t*>(&h3)) ^ (((sg & 0x40u) << 9)  | ((sg & 0x80u) << 24)));
-                    } else {
-                        const uint8_t* blk = row + (size_t) (kb >> 3) * Ty<T>::B;
-                        const uint8_t* q = blk + 2 + 8 * (kb & 7);
-                        const uint32_t a1 = ld2(q + 4);
-                        const uint4 g = __ldg(g_iq2xxs_half + q[tq]);
-                        const uint32_t v = (a1 >> (7 * tq)) & 127u, sg = v | ((__popc(v) & 1u) << 7);
-                        const __half2 dl2 = __float2half2_rn(h2f(blk) * (float) (2 * (int) (a1 >> 28) + 1) * 0.125f);
-                        const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&g.x), dl2);
-                        const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&g.y), dl2);
-                        const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&g.z), dl2);
-                        const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&g.w), dl2);
-                        u.v = make_uint4(
-                            (*reinterpret_cast<const uint32_t*>(&h0)) ^ (((sg & 0x01u) << 15) | ((sg & 0x02u) << 30)),
-                            (*reinterpret_cast<const uint32_t*>(&h1)) ^ (((sg & 0x04u) << 13) | ((sg & 0x08u) << 28)),
-                            (*reinterpret_cast<const uint32_t*>(&h2)) ^ (((sg & 0x10u) << 11) | ((sg & 0x20u) << 26)),
-                            (*reinterpret_cast<const uint32_t*>(&h3)) ^ (((sg & 0x40u) << 9)  | ((sg & 0x80u) << 24)));
-                    }
-                } else {
-                    float w8[8];
-                    deq8<T>(row, kb, tq, tab, w8);
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) u.h[j] = __float2half_rn(w8[j]);
-                }
-            } else {
-                u.v = make_uint4(0u, 0u, 0u, 0u);
-            }
-            const int sw = (tr >> 1) & 7;
-            const int c0w = (2 * tq) ^ sw, c1w = (2 * tq + 1) ^ sw;
-            *reinterpret_cast<uint2*>(dst + 4 * c0w) = make_uint2(u.v.x, u.v.y);
-            *reinterpret_cast<uint2*>(dst + 4 * c1w) = make_uint2(u.v.z, u.v.w);
-        }
-#pragma unroll
-        for (int qb = 0; qb < RM; ++qb) {
-            if (qb >= nrm) break;
-            const int xr = qb * BM + tr;
-            const int sr = RM == 1 ? (tr < nr ? (GATE_UP ? a.idx[r0 + tr] : r0 + tr) : -1) : src[xr];
-            const int sw = (xr >> 1) & 7;
-            __half* xrow = &Tl.x[xr][0];
-            if (a.xh_vec) {
-                uint4 v = make_uint4(0u, 0u, 0u, 0u);
-                if (sr >= 0) v = *reinterpret_cast<const uint4*>(a.xh + (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8);
-                *reinterpret_cast<uint2*>(xrow + 4 * ((2 * tq) ^ sw)) = make_uint2(v.x, v.y);
-                *reinterpret_cast<uint2*>(xrow + 4 * ((2 * tq + 1) ^ sw)) = make_uint2(v.z, v.w);
-            } else {
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    __half v = __float2half_rn(0.0f);
-                    if (sr >= 0) {
-                        const size_t at = (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8 + j;
-                        v = GATE_UP ? __float2half_rn(a.xf[at]) : __ushort_as_half(a.xh[at]);
-                    }
-                    const int cc = (tq * 8 + j) >> 2;
-                    xrow[4 * (cc ^ sw) + (j & 3)] = v;
-                }
-            }
-        }
-        __syncthreads();
-#pragma unroll
-        for (int kk = 0; kk < 32; kk += 16) {
-#pragma unroll
-            for (int q = 0; q < Q; ++q) {
-                if ((q >> 1) >= nrm || q * 32 + wm_ * 16 >= nr) continue;
-                const int ch = (kk >> 2) + g;
-                const int rowA = q * 32 + wm_ * 16 + l16;
-                union { uint2 u; mf_h4 h; } la;
-                la.u = *reinterpret_cast<const uint2*>(&Tl.x[rowA][4 * (ch ^ ((rowA >> 1) & 7))]);
-                mf_h4 av = la.h;
-#pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const int rowB = (wn + j) * 16 + l16;
-                    union { uint2 u; mf_h4 h; } lb;
-                    lb.u = *reinterpret_cast<const uint2*>(&Tl.wg[rowB][4 * (ch ^ ((rowB >> 1) & 7))]);
-                    mf_h4 bv = lb.h;
-                    fg[q][j] = __builtin_amdgcn_mfma_f32_16x16x16f16(av, bv, fg[q][j], 0, 0, 0);
-                    if (TWO) {
-                        lb.u = *reinterpret_cast<const uint2*>(&Tl.wu[rowB][4 * (ch ^ ((rowB >> 1) & 7))]);
-                        bv = lb.h;
-                        fu[q][j] = __builtin_amdgcn_mfma_f32_16x16x16f16(av, bv, fu[q][j], 0, 0, 0);
-                    }
-                }
-            }
-        }
-        __syncthreads();
-    }
-    // MFMA D layout: lane l holds row 4 g + i, column l16 of its 16 x 16 tile
-#pragma unroll
-    for (int q = 0; q < Q; ++q) {
-        if ((q >> 1) >= nrm || q * 32 + wm_ * 16 >= nr) continue;
-        const int r = q * 32 + wm_ * 16 + 4 * g;
-        const int cb = c0 + wn * 16 + l16;
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                if (r + i >= nr) continue;
-                const int c = cb + j * 16;
-                if (c >= Nout) continue;
-                const size_t lr = (size_t) (r0 + r + i);
-                const float v = fg[q][j][i];
-                if constexpr (!GATE_UP) a.y[lr * a.ldo + c] = v;
-                else if constexpr (TWO)
-                    a.h[lr * a.ldo + c] =
-                        __half_as_ushort(__float2half_rn(act_out<EPI>(v, fu[q][j][i], a.limit)));
-                else if constexpr (EPI == 2) a.graw[lr * a.n_ff + c] = v;
-                else
-                    a.h[lr * a.ldo + c] =
-                        __half_as_ushort(__float2half_rn(act_split(a.graw[lr * a.n_ff + c], v, a.limit, a.act)));
-            }
-        }
-    }
-    };
-    auto run_pipe = [&]() {
-    struct Bundle {
-        uint32_t q0a, q0b, q1a, q1b, aux0, aux1;   // raw code words (for IQ2: q0a=a0, q0b=a1; IQ3: w0,w1,aux)
-        uint16_t rd0, rd1;                          // scale half bits
-        uint4 grid0[2], grid1[2];                   // pre-fetched codebook entries (2 per row for IQ3, 1 used for IQ2)
-        uint4 xv[RM > 0 ? RM : 1];                  // prefetched xh uint4 for x staging (sr >= 0)
-    };
-    // For IQ2 only need 1 uint4 grid per m; allocate 2 for simplicity and only touch used ones via helper
-    auto load_bundle = [&](int kb, Bundle& B) {
-        const bool has_k = kb * 32 < K;
-        #pragma unroll
-        for (int m = 0; m < (TWO ? 2 : 1); ++m) {
-            uint32_t qa=0, qb=0, aux=0; uint16_t rd=0; uint4 gr0=make_uint4(0,0,0,0), gr1=gr0;
-            if (c0 + tr < Nout) {
-                const uint8_t* row = blob + a.tr[GATE_UP ? m : 2] + (size_t) (c0 + tr) * rb;
-                const uint8_t* blk = row + (size_t) (kb >> 3) * Ty<T>::B;
-                if constexpr (kFastIq3) {
-                    const uint8_t* qs = blk + 2; const int ib3 = kb & 7;
-                    aux = ld2(qs + 64 + 4 * ib3);
-                    qa = ld2(qs + 8 * ib3); qb = ld2(qs + 8 * ib3 + 4);
-                    rd = *(const uint16_t*) blk;
-                    gr0 = __ldg(g_iq3xxs_half + qs[8 * ib3 + 2 * tq]);
-                    gr1 = __ldg(g_iq3xxs_half + qs[8 * ib3 + 2 * tq + 1]);
-                } else {
-                    const uint8_t* q = blk + 2 + 8 * (kb & 7);
-                    qa = ld2(q); qb = ld2(q + 4); rd = *(const uint16_t*) blk;
-                    gr0 = __ldg(g_iq2xxs_half + q[tq]);
-                }
-            }
-            if (m == 0) { B.q0a=qa; B.q0b=qb; B.aux0=aux; B.rd0=rd; B.grid0[0]=gr0; B.grid0[1]=gr1; }
-            else { B.q1a=qa; B.q1b=qb; B.aux1=aux; B.rd1=rd; B.grid1[0]=gr0; B.grid1[1]=gr1; }
-        }
-        #pragma unroll
-        for (int qb_i = 0; qb_i < RM; ++qb_i) {
-            B.xv[qb_i] = make_uint4(0,0,0,0);
-            if (has_k) {
-                int xr = qb_i * BM + tr;
-                int sr = RM == 1 ? (tr < nr ? (GATE_UP ? a.idx[r0 + tr] : r0 + tr) : -1) : src[xr];
-                if (sr >= 0) B.xv[qb_i] = *reinterpret_cast<const uint4*>(a.xh + (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8);
-            }
-        }
-    };
-    auto write_lands = [&](const Bundle& B, int kb) {
-        #pragma unroll
-        for (int m = 0; m < (TWO ? 2 : 1); ++m) {
-            __half* dst = m == 0 ? &Tl.wg[tr][0] : &Tl.wu[tr][0];
-            union { uint4 v; __half h[8]; } u;
-            if (c0 + tr < Nout) {
-                const uint32_t a0 = m==0 ? B.q0a : B.q1a, a1 = m==0 ? B.q0b : B.q1b;
-                if constexpr (kFastIq3) {
-                    const uint32_t aux = m==0 ? B.aux0 : B.aux1;
-                }
-                // Use exact original decode expressions on prefetched values to guarantee identical bits:
-                if constexpr (kFastIq3) {
-                    const uint32_t aux = m==0 ? B.aux0 : B.aux1;
-                    // need w0,w1 not qa/qb raw bytes? For IQ3 ld2(qs+8*ib) returned 4 bytes = w0! ld2(qs+8*ib+4) = w1 -> qa is w0 (32-bit) and qb is w1 (32-bit)!
-                    const uint32_t v = (aux >> (7 * tq)) & 127u, sg = v | ((__popc(v) & 1u) << 7);
-                    const float hd = __half2float(__ushort_as_half(m==0 ? B.rd0 : B.rd1));
-                    const __half2 dl2 = __float2half2_rn(hd * (float) (2 * (int) (aux >> 28) + 1) * 0.25f);
-                    const uint4 g0 = B.grid0[0], g1 = m==0 ? B.grid0[1] : B.grid1[1];
-                    const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&g0.x), dl2);
-                    const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&g0.y), dl2);
-                    const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&g1.x), dl2);
-                    const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&g1.y), dl2);
-                    u.v = make_uint4((*reinterpret_cast<const uint32_t*>(&h0)) ^ (((sg & 0x01u) << 15) | ((sg & 0x02u) << 30)),
-                                     (*reinterpret_cast<const uint32_t*>(&h1)) ^ (((sg & 0x04u) << 13) | ((sg & 0x08u) << 28)),
-                                     (*reinterpret_cast<const uint32_t*>(&h2)) ^ (((sg & 0x10u) << 11) | ((sg & 0x20u) << 26)),
-                                     (*reinterpret_cast<const uint32_t*>(&h3)) ^ (((sg & 0x40u) << 9)  | ((sg & 0x80u) << 24)));
-                } else {
-                    // IQ2: qa = a0 (ld2(q)), qb = a1 (ld2(q+4)); grid entry index was q[tq] = byte tq of qa? q[0..3] bytes of a0!
-                    const uint32_t a1v = a1;
-                    const uint32_t v = (a1v >> (7 * tq)) & 127u, sg = v | ((__popc(v) & 1u) << 7);
-                    const uint4 g0 = B.grid0[0];
-                    const float hd = __half2float(__ushort_as_half(m==0 ? B.rd0 : B.rd1));
-                    const __half2 dl2 = __float2half2_rn(hd * (float) (2 * (int) (a1v >> 28) + 1) * 0.125f);
-                    const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&g0.x), dl2);
-                    const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&g0.y), dl2);
-                    const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&g0.z), dl2);
-                    const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&g0.w), dl2);
-                    u.v = make_uint4((*reinterpret_cast<const uint32_t*>(&h0)) ^ (((sg & 0x01u) << 15) | ((sg & 0x02u) << 30)),
-                                     (*reinterpret_cast<const uint32_t*>(&h1)) ^ (((sg & 0x04u) << 13) | ((sg & 0x08u) << 28)),
-                                     (*reinterpret_cast<const uint32_t*>(&h2)) ^ (((sg & 0x10u) << 11) | ((sg & 0x20u) << 26)),
-                                     (*reinterpret_cast<const uint32_t*>(&h3)) ^ (((sg & 0x40u) << 9)  | ((sg & 0x80u) << 24)));
-                }
-            } else u.v = make_uint4(0u,0u,0u,0u);
-            const int sw = (tr >> 1) & 7;
-            const int c0w = (2 * tq) ^ sw, c1w = (2 * tq + 1) ^ sw;
-            *reinterpret_cast<uint2*>(dst + 4 * c0w) = make_uint2(u.v.x, u.v.y);
-            *reinterpret_cast<uint2*>(dst + 4 * c1w) = make_uint2(u.v.z, u.v.w);
-        }
-        #pragma unroll
-        for (int qb = 0; qb < RM; ++qb) {
-            if (qb >= nrm) break;
-            const int xr = qb * BM + tr;
-            const int sw = (xr >> 1) & 7;
-            __half* xrow = &Tl.x[xr][0];
-            const uint4 v = B.xv[qb];
-            *reinterpret_cast<uint2*>(xrow + 4 * ((2 * tq) ^ sw)) = make_uint2(v.x, v.y);
-            *reinterpret_cast<uint2*>(xrow + 4 * ((2 * tq + 1) ^ sw)) = make_uint2(v.z, v.w);
-        }
-    };
-
-    Bundle cur;
-    load_bundle(0, cur);
-    const int nkb = K / 32;
-    mf_f4 fg[Q][2], fu[Q][2];
-#pragma unroll
-    for (int q = 0; q < Q; ++q)
-        for (int j = 0; j < 2; ++j)
-            for (int i = 0; i < 4; ++i) fg[q][j][i] = fu[q][j][i] = 0.0f;
-    for (int kb = 0; kb < nkb; ++kb) {
-        write_lands(cur, kb);
-        __syncthreads();
-        Bundle nxt;
-        if (kb + 1 < nkb) load_bundle(kb + 1, nxt);
-#pragma unroll
-        for (int kk = 0; kk < 32; kk += 16) {
-#pragma unroll
-            for (int q = 0; q < Q; ++q) {
-                if ((q >> 1) >= nrm || q * 32 + wm_ * 16 >= nr) continue;
-                const int ch = (kk >> 2) + g;
-                const int rowA = q * 32 + wm_ * 16 + l16;
-                union { uint2 u; mf_h4 h; } la;
-                la.u = *reinterpret_cast<const uint2*>(&Tl.x[rowA][4 * (ch ^ ((rowA >> 1) & 7))]);
-                mf_h4 av = la.h;
-#pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const int rowB = (wn + j) * 16 + l16;
-                    union { uint2 u; mf_h4 h; } lb;
-                    lb.u = *reinterpret_cast<const uint2*>(&Tl.wg[rowB][4 * (ch ^ ((rowB >> 1) & 7))]);
-                    mf_h4 bv = lb.h;
-                    fg[q][j] = __builtin_amdgcn_mfma_f32_16x16x16f16(av, bv, fg[q][j], 0, 0, 0);
-                    if (TWO) {
-                        lb.u = *reinterpret_cast<const uint2*>(&Tl.wu[rowB][4 * (ch ^ ((rowB >> 1) & 7))]);
-                        bv = lb.h;
-                        fu[q][j] = __builtin_amdgcn_mfma_f32_16x16x16f16(av, bv, fu[q][j], 0, 0, 0);
-                    }
-                }
-            }
-        }
-        __syncthreads();
-        cur = nxt;
-    }
-    // MFMA D layout: lane l holds row 4 g + i, column l16 of its 16 x 16 tile
-#pragma unroll
-    for (int q = 0; q < Q; ++q) {
-        if ((q >> 1) >= nrm || q * 32 + wm_ * 16 >= nr) continue;
-        const int r = q * 32 + wm_ * 16 + 4 * g;
-        const int cb = c0 + wn * 16 + l16;
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                if (r + i >= nr) continue;
-                const int c = cb + j * 16;
-                if (c >= Nout) continue;
-                const size_t lr = (size_t) (r0 + r + i);
-                const float v = fg[q][j][i];
-                if constexpr (!GATE_UP) a.y[lr * a.ldo + c] = v;
-                else if constexpr (TWO)
-                    a.h[lr * a.ldo + c] =
-                        __half_as_ushort(__float2half_rn(act_out<EPI>(v, fu[q][j][i], a.limit)));
-                else if constexpr (EPI == 2) a.graw[lr * a.n_ff + c] = v;
-                else
-                    a.h[lr * a.ldo + c] =
-                        __half_as_ushort(__float2half_rn(act_split(a.graw[lr * a.n_ff + c], v, a.limit, a.act)));
-            }
-        }
-    }
-    };
-    if constexpr (fast_iq2 && GATE_UP && TWO) {
-        if (a.tc_pipe != 0 && a.xh_vec) { run_pipe(); return; }
-    }
-    run_orig();
 #else
 #if defined(MAYA_USE_HIP)
     namespace wm = rocwmma;
@@ -2543,7 +2140,6 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
         }
         __syncthreads();
     }
-#endif
 #endif
 }
 #endif
@@ -4114,36 +3710,22 @@ __global__ void __launch_bounds__(kThreads) values_kernel(const uint8_t* __restr
 // as ds4_gguf.cu's: sm_70 and later (AMD: RDNA 3 / 4), MAYA_DS4_NO_TC=1 keeps the F32 kernel - per device (the GPUs
 // of a run need not be of one generation: one before sm_70 beside newer ones keeps its F32 kernel)
 bool tc_ok() {
-#if defined(MAYA_USE_HIP) && !MAYA_HAS_WMMA && !defined(MAYA_HIP_WAVE64)
+#if defined(MAYA_USE_HIP) && !MAYA_HAS_WMMA
     return false;
 #else
     static const bool off = [] {
         const char* v = std::getenv("MAYA_DS4_NO_TC");
         return v != nullptr && v[0] == '1';
     }();
-#if defined(MAYA_HIP_WAVE64)
-    static const bool mfma_off = [] {
-        const char* v = std::getenv("DS4_IQ_MFMA");
-        return v != nullptr && v[0] == '0';
-    }();
-#endif
     static std::atomic<int> known[64];   // 0: not asked yet, 1: no, 2: yes
     int dev = 0;
     if (off || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-#if defined(MAYA_HIP_WAVE64)
-    if (mfma_off) return false;
-#endif
     int k = known[dev].load(std::memory_order_relaxed);
     if (k == 0) {
 #if defined(MAYA_USE_HIP)
         cudaDeviceProp p{};
-#if defined(MAYA_HIP_WAVE64)
-        // Every arch of a wave64 CDNA build has MFMA 16x16x16 f16
-        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx", 3) == 0;
-#else
         const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
                         (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || std::strncmp(p.gcnArchName, "gfx12", 5) == 0);
-#endif
 #else
         int major = 0;
         const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 7;
@@ -4604,11 +4186,7 @@ static int tc_rows_mult() {   // (set_tc_kernel's RM for this device: DS4_IQ_TC_
     int k = known[dev].load(std::memory_order_relaxed);
     if (k == 0) {
         cudaDeviceProp prop{};
-        // gfx90a: RM=2 measured -15.6% set_tc / -7% prompt8k kernel time over RM=1 after the round-12 swizzled
-        // kLdTile=32 tiles (the earlier RM=2 rejections predate that tile layout); RM=4 is still worse.
-        k = cudaGetDeviceProperties(&prop, dev) == cudaSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ? 4
-            : std::strncmp(prop.gcnArchName, "gfx90a", 6) == 0 ? 2
-            : 1;
+        k = cudaGetDeviceProperties(&prop, dev) == cudaSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ? 4 : 1;
         known[dev].store(k, std::memory_order_relaxed);
     }
     return k;
@@ -4630,10 +4208,8 @@ static int tc_rows_mult() {   // (set_tc_kernel's RM for this device: DS4_IQ_TC_
     return k;
 #endif
 }
-#if defined(MAYA_USE_HIP) && (MAYA_HAS_WMMA || defined(MAYA_HIP_WAVE64))
-const int* mmq_host_bounds_ptr();
-#endif
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
+const int* mmq_host_bounds_ptr();
 #include "ds4_rdna_pf.inc"
 #endif
 
@@ -4866,18 +4442,10 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
     if (rdna_pf::try_launch<T, GU, EPI>(a, grid.z, s)) return;
 #endif
-#if !defined(MAYA_USE_HIP) || MAYA_HAS_WMMA || defined(MAYA_HIP_WAVE64)
+#if !defined(MAYA_USE_HIP) || MAYA_HAS_WMMA
     if (tc_ok()) {
-#if defined(MAYA_HIP_WAVE64)
-        init_fast_grids();
-#endif
         SetArgs b = a;   // (gate / up: FP16 rows when the caller gave them - set_gate_up's x16)
         b.xh_vec = b.xh != nullptr && ((uintptr_t) b.xh & 15) == 0 && (b.ldx & 7) == 0 ? 1 : 0;
-        static const int tc_pipe_env = [] {
-            const char* e = std::getenv("DS4_TC_PIPE");
-            return e != nullptr && *e != '\0' ? std::atoi(e) : 1;   // default on: pipelined gate/up load (bit-exact)
-        }();
-        b.tc_pipe = tc_pipe_env != 0 ? 1 : 0;
         // Request max shared-memory carveout (96 KB on Volta sm_70) once per device for both RM=1 and RM=2
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         static std::atomic<uint64_t> carved_mask{0};
@@ -4900,11 +4468,7 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 #endif
         // a block's rows, 64 x rm, for the sets whose busiest expert has more than 64 rows: 4 on AMD gfx11, 2 on Volta
         const int rm = tc_rows_mult();
-        // (r15: RM=2 wins where the experts fill their 128-row tile - the 8K read's ~256 rows an expert, +2.9%
-        //  bench and -16% set_tc kernel time - but loses ~12% of the 2K read where the average is 64 and RM=1's
-        //  64-row tile is exactly full.  Gate it on the chunk's average rows per expert.)
-        const int avg_rows = a.n_exp > 0 ? (int) ((a.bounds[a.n_exp] - a.bounds[0]) / a.n_exp) : 0;
-        if (rm > 1 && a.max_rows > BM && avg_rows > 100) {
+        if (rm > 1 && a.max_rows > BM) {
             dim3 g2 = grid;
             g2.x = (unsigned) ((a.max_rows + BM * rm - 1) / (BM * rm));
             if (rm == 4) pdl_launch(set_tc_kernel<T, GU, EPI, 4>, g2, kThreads, 0, s, b);
@@ -5079,7 +4643,7 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
     const int lmax = light_max_rows(a.max_rows);
     if (lmax <= 0) return false;
     LightCompact lc;
-#if defined(MAYA_USE_HIP) && (MAYA_HAS_WMMA || defined(MAYA_HIP_WAVE64))
+#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
     static const bool compact_on = [] {
         const char* e = std::getenv("DS4_LIGHT_COMPACT");
         if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
@@ -6054,7 +5618,7 @@ void set_persist(int on) { g_persist_set.store(on < 0 ? -1 : on != 0 ? 1 : 0, st
 namespace {
 thread_local int mmq_rows = 0;
 thread_local const int* mmq_host_bounds = nullptr;
-#if defined(MAYA_USE_HIP) && (MAYA_HAS_WMMA || defined(MAYA_HIP_WAVE64))
+#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
 const int* mmq_host_bounds_ptr() { return mmq_host_bounds; }
 #endif
 }

@@ -111,7 +111,6 @@ struct SetArgs {
     float* graw = nullptr;     // ... the gate's F32 sums between them: [local rows][n_ff] (the caller's scratch)
     const uint32_t* tiles = nullptr;   // optional compact (expert<<16 | row_tile) list to skip empty blocks
     int n_tiles = 0;
-    int tc_pipe = 1;             // set_tc: software-pipelined gate/up load path (bit-exact; DS4_TC_PIPE=0 off)
 };
 #if defined(MAYA_USE_HIP)
 // Host metadata for a prompt set, valid only within this scope; nested calls restore their caller's metadata.
